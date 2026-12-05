@@ -2,6 +2,7 @@ import { auth } from './firebase';
 import type {
   AnalyticsConnectionStatus,
   AnalyticsDateRange,
+  AnalyticsFunnelReportData,
   AnalyticsRealtimeData,
   AnalyticsReportData
 } from '../types';
@@ -63,4 +64,22 @@ export async function fetchAdminAnalyticsReport(
     throw new Error(errBody.error || `Analytics report request failed (${res.status}).`);
   }
   return (await res.json()) as AnalyticsReportData;
+}
+
+export async function fetchAdminAnalyticsFunnel(
+  range: AnalyticsDateRange,
+  forceRefresh = false
+): Promise<AnalyticsFunnelReportData> {
+  const headers = await getAdminAuthHeaders();
+  const params = new URLSearchParams({ range });
+  if (forceRefresh) params.set('refresh', '1');
+  const res = await fetch(`/api/analytics/funnel?${params.toString()}`, {
+    method: 'GET',
+    headers
+  });
+  if (!res.ok) {
+    const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(errBody.error || `Funnel analytics request failed (${res.status}).`);
+  }
+  return (await res.json()) as AnalyticsFunnelReportData;
 }

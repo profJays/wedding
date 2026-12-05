@@ -503,6 +503,24 @@ export interface PublicAnalyticsConfig {
   siteUrl: string;
 }
 
+export interface FrontendEventPayloadAuditEntry {
+  eventName: string;
+  category: 'Section Tracking' | 'Wedding Experience';
+  expectedSectionName: string;
+  expectedInteractionType: string;
+  allowedStatuses: Array<'started' | 'completed' | 'failed'>;
+  firedCount: number;
+  dispatchedCount: number;
+  suppressedCount: number;
+  lastFiredAt: string | null;
+  dispatchedToGa4: boolean;
+  hasSectionName: boolean;
+  hasInteractionType: boolean;
+  hasInteractionStatus: boolean;
+  latestParams: Record<string, string | number | boolean> | null;
+  issues: string[];
+}
+
 export interface FrontendAnalyticsDiagnostics {
   gtagScriptLoaded: boolean;
   gtagScriptStatus: 'loaded' | 'loading' | 'blocked_or_failed';
@@ -525,6 +543,7 @@ export interface FrontendAnalyticsDiagnostics {
     at: string;
     debugMode: boolean;
   } | null;
+  eventPayloadAudit: FrontendEventPayloadAuditEntry[];
   errors: string[];
 }
 
@@ -544,6 +563,29 @@ export type AnalyticsErrorCode =
   | 'permission_denied'
   | 'quota_exceeded'
   | 'api_error';
+
+export type AnalyticsCustomDimensionState =
+  | 'ready'
+  | 'awaiting_data'
+  | 'not_registered'
+  | 'processing_delay';
+
+export interface AnalyticsCustomDimensionItem {
+  parameterName: 'section_name' | 'interaction_status' | 'interaction_type';
+  apiName: string;
+  registeredInGa4: boolean;
+  uiName: string | null;
+  dataPopulated: boolean;
+  populatedRowCount: number;
+  unattributedEventCount: number;
+}
+
+export interface AnalyticsCustomDimensionsStatus {
+  verifiedAt: string;
+  metadataAvailable: boolean;
+  allRegistered: boolean;
+  dimensions: AnalyticsCustomDimensionItem[];
+}
 
 export interface AnalyticsConnectionStatus {
   trackingConfigured: boolean;
@@ -661,6 +703,7 @@ export interface AnalyticsSectionMetric {
   views: number | null;
   totalEngagementSeconds: number | null;
   avgEngagementSeconds: number | null;
+  engagementSharePct: number | null;
 }
 
 export interface AnalyticsWeddingExperienceMetric {
@@ -713,7 +756,137 @@ export interface AnalyticsReportData {
   trafficSources: AnalyticsTrafficSourceMetric[];
   sections: AnalyticsSectionMetric[];
   sectionMetricsAvailable: boolean;
+  sectionMetricsState: AnalyticsCustomDimensionState;
+  sectionMetricsMessage: string | null;
   weddingExperience: AnalyticsWeddingExperienceMetric[];
   interactionStatusAvailable: boolean;
+  interactionStatusState: AnalyticsCustomDimensionState;
+  interactionStatusMessage: string | null;
+  customDimensionsStatus: AnalyticsCustomDimensionsStatus | null;
+}
+
+// ---------------------------------------------------------------------------
+// Guest Journey Funnel & Conversion Analytics Types
+// ---------------------------------------------------------------------------
+export type FunnelPathId = 'full_journey' | 'skip_challenge' | 'direct_website';
+
+export type FunnelStageKey =
+  | 'invitation_opened'
+  | 'invitation_entry_click'
+  | 'wedding_challenge_completed'
+  | 'main_website_entered'
+  | 'rsvp_form_opened'
+  | 'rsvp_submitted';
+
+export interface FunnelStageMetric {
+  stageKey: FunnelStageKey;
+  stepNumber: number;
+  label: string;
+  eventName: string;
+  uniqueUsers: number | null;
+  stageSessions: number | null;
+  conversionFromPrevPct: number | null;
+  dropOffCount: number | null;
+  dropOffPct: number | null;
+  avgSecondsFromPrevStage: number | null;
+  previousPeriodUsers: number | null;
+  deltaUsersPct: number | null;
+}
+
+export interface FunnelPathSummary {
+  pathId: FunnelPathId;
+  title: string;
+  subtitle: string;
+  entryUsers: number | null;
+  websiteUsers: number | null;
+  rsvpOpenedUsers: number | null;
+  rsvpSubmittedUsers: number | null;
+  overallConversionPct: number | null;
+  stages: FunnelStageMetric[];
+  note: string | null;
+}
+
+export interface FunnelDropOffSummary {
+  mostCommonExitStage: {
+    stageKey: FunnelStageKey;
+    label: string;
+    dropOffCount: number;
+    dropOffPct: number;
+  } | null;
+  lowestConversionStage: {
+    stageKey: FunnelStageKey;
+    label: string;
+    conversionFromPrevPct: number;
+  } | null;
+  successfulJourneys: number | null;
+  incompleteJourneys: number | null;
+  inProgressJourneys: number | null;
+  overallInvitationToRsvpPct: number | null;
+  overallWebsiteToRsvpPct: number | null;
+  avgTotalJourneySeconds: number | null;
+}
+
+export interface FunnelTrendPoint {
+  date: string; // YYYY-MM-DD (or week start YYYY-MM-DD)
+  label: string;
+  invitationOpened: number;
+  entryClicked: number;
+  challengeCompleted: number;
+  websiteEntered: number;
+  rsvpOpened: number;
+  rsvpSubmitted: number;
+}
+
+export interface FunnelPeriodComparison {
+  enabled: boolean;
+  currentRangeLabel: string;
+  previousRangeLabel: string;
+  currentEntrants: number;
+  previousEntrants: number;
+  entrantsDeltaPct: number | null;
+  currentWebsiteEntrants: number;
+  previousWebsiteEntrants: number;
+  websiteEntrantsDeltaPct: number | null;
+  currentRsvps: number;
+  previousRsvps: number;
+  rsvpsDeltaPct: number | null;
+  currentConversionPct: number | null;
+  previousConversionPct: number | null;
+  conversionDeltaPts: number | null;
+}
+
+export interface AnalyticsFunnelReportData {
+  available: boolean;
+  dataState: AnalyticsReportDataState;
+  dataStateMessage: string | null;
+  propertyTimeZone: string | null;
+  dateRangeApplied: {
+    startDate: string;
+    endDate: string;
+    resolvedStartDate: string;
+    resolvedEndDate: string;
+  } | null;
+  comparisonDateRange: {
+    startDate: string;
+    endDate: string;
+    resolvedStartDate: string;
+    resolvedEndDate: string;
+  } | null;
+  range: AnalyticsDateRange;
+  fetchedAt: string;
+  cached: boolean;
+  status: AnalyticsConnectionStatus;
+  processingGuardActive: boolean;
+  processingGuardMessage: string | null;
+  statusFilterMode: 'strict_completed_only' | 'event_only_pre_registration';
+  attributionMethodology: string;
+  limitations: string[];
+  primaryFunnel: FunnelStageMetric[];
+  paths: FunnelPathSummary[];
+  dropOff: FunnelDropOffSummary;
+  dailyTrends: FunnelTrendPoint[];
+  weeklyTrends: FunnelTrendPoint[];
+  comparison: FunnelPeriodComparison | null;
+  challengeSkippedEventCount: number | null;
 }
 

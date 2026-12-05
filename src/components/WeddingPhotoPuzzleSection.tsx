@@ -37,6 +37,10 @@ import {
   trackPuzzleStarted,
   trackSongSuggestionSubmitted
 } from '../services/analytics';
+import {
+  scrollRewardElementIntoView,
+  shouldTriggerRewardScroll
+} from '../utils/puzzleScroll';
 
 export const PUZZLE_REWARD_SESSION_KEY = 'mjay2026_puzzle_reward_unlocked';
 const SUBMITTED_SUGGESTIONS_SESSION_KEY = 'mjay2026_song_suggestions_submitted';
@@ -200,13 +204,15 @@ export interface WeddingPuzzleBoardProps {
   coupleNames: string;
   isPreviewModal?: boolean;
   onSolved?: () => void;
+  onBoardReset?: () => void;
 }
 
 export const WeddingPuzzleBoard: React.FC<WeddingPuzzleBoardProps> = ({
   imageUrl,
   coupleNames,
   isPreviewModal = false,
-  onSolved
+  onSolved,
+  onBoardReset
 }) => {
   const processed = useSquarePuzzleImage(imageUrl, WEDDING_PHOTOS.story.src);
 
@@ -258,6 +264,8 @@ export const WeddingPuzzleBoard: React.FC<WeddingPuzzleBoardProps> = ({
     }
   }, [solved, triggerCelebration, onSolved, isPreviewModal, moves]);
 
+  const movesRef = useRef(0);
+
   const performSwap = useCallback(
     (slotA: number, slotB: number) => {
       if (solved || slotA === slotB) return;
@@ -268,16 +276,16 @@ export const WeddingPuzzleBoard: React.FC<WeddingPuzzleBoardProps> = ({
         }
         return next;
       });
-      setMoves((m) => {
-        const nextMoves = m + 1;
-        if (!isPreviewModal) {
-          if (m === 0) {
-            trackPuzzleStarted();
-          }
-          trackPuzzleMove(nextMoves);
+      const prevMoves = movesRef.current;
+      const nextMoves = prevMoves + 1;
+      movesRef.current = nextMoves;
+      setMoves(nextMoves);
+      if (!isPreviewModal) {
+        if (prevMoves === 0) {
+          trackPuzzleStarted();
         }
-        return nextMoves;
-      });
+        trackPuzzleMove(nextMoves);
+      }
       setSelectedSlot(null);
       setDraggedSlot(null);
       setDragOverSlot(null);
@@ -304,8 +312,10 @@ export const WeddingPuzzleBoard: React.FC<WeddingPuzzleBoardProps> = ({
     setSelectedSlot(null);
     setDraggedSlot(null);
     setDragOverSlot(null);
+    movesRef.current = 0;
     setMoves(0);
     celebrationFiredRef.current = false;
+    onBoardReset?.();
   };
 
   const handlePlayAgain = () => {
@@ -315,8 +325,10 @@ export const WeddingPuzzleBoard: React.FC<WeddingPuzzleBoardProps> = ({
     setSelectedSlot(null);
     setDraggedSlot(null);
     setDragOverSlot(null);
+    movesRef.current = 0;
     setMoves(0);
     celebrationFiredRef.current = false;
+    onBoardReset?.();
   };
 
   // Keyboard Escape clears active tile selection
@@ -644,6 +656,7 @@ export const WeddingPhotoPuzzleSection: React.FC<WeddingPhotoPuzzleSectionProps>
   const [rewardUnlocked, setRewardUnlocked] = useState<boolean>(() =>
     readPuzzleUnlockedSession()
   );
+  const [completionScrollToken, setCompletionScrollToken] = useState<number>(0);
   const [selectedNotice, setSelectedNotice] = useState<string | null>(null);
   const [showSuggestForm, setShowSuggestForm] = useState(false);
   const [suggestTitle, setSuggestTitle] = useState('');
@@ -653,7 +666,21 @@ export const WeddingPhotoPuzzleSection: React.FC<WeddingPhotoPuzzleSectionProps>
   const [suggestSuccess, setSuggestSuccess] = useState<string | null>(null);
   const [lastSuggestionAt, setLastSuggestionAt] = useState<number>(0);
 
+  const rewardCardRef = useRef<HTMLDivElement | null>(null);
+  const lastScrolledTokenRef = useRef<number>(0);
+  const scheduledTokenRef = useRef<number>(0);
+  const rewardScrollTimerRef = useRef<number | null>(null);
+
   const sectionTypoProps = getSectionTypographyProps('puzzle', typography);
+  const hasRewardContent = puzzleSongRewardsEnabled || songSuggestionsEnabled;
+
+  const clearPendingRewardScroll = useCallback(() => {
+    if (rewardScrollTimerRef.current !== null) {
+      window.clearTimeout(rewardScrollTimerRef.current);
+      rewardScrollTimerRef.current = null;
+    }
+    scheduledTokenRef.current = 0;
+  }, []);
 
   const handlePuzzleSolved = useCallback(() => {
     setRewardUnlocked(true);
@@ -662,7 +689,55 @@ export const WeddingPhotoPuzzleSection: React.FC<WeddingPhotoPuzzleSectionProps>
     } catch {
       // Ignore private mode storage limits
     }
+    setCompletionScrollToken((prev) => prev + 1);
   }, []);
+
+  // Scroll smoothly once per completed puzzle after celebration & reward render settle
+  useEffect(() => {
+    if (
+      !shouldTriggerRewardScroll({
+        completionToken: completionScrollToken,
+        lastScrolledToken: lastScrolledTokenRef.current,
+        rewardUnlocked,
+        hasRewardContent
+      })
+    ) {
+      return;
+    }
+
+    if (scheduledTokenRef.current === completionScrollToken) {
+      return;
+    }
+
+    clearPendingRewardScroll();
+    scheduledTokenRef.current = completionScrollToken;
+
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+
+    // Let puzzle completion celebration & AnimatePresence solved reveal finish mounting
+    const settleDelayMs = prefersReducedMotion ? 140 : 580;
+
+    rewardScrollTimerRef.current = window.setTimeout(() => {
+      rewardScrollTimerRef.current = null;
+      const targetEl = rewardCardRef.current;
+      if (!targetEl) {
+        scheduledTokenRef.current = 0;
+        return;
+      }
+      lastScrolledTokenRef.current = completionScrollToken;
+      scheduledTokenRef.current = 0;
+      scrollRewardElementIntoView(targetEl, { reducedMotion: prefersReducedMotion });
+    }, settleDelayMs);
+  }, [completionScrollToken, rewardUnlocked, hasRewardContent, clearPendingRewardScroll]);
+
+  // Cancel any pending scroll only when component unmounts
+  useEffect(() => {
+    return () => {
+      clearPendingRewardScroll();
+    };
+  }, [clearPendingRewardScroll]);
 
   const handleSongSelectChange = async (e: React.ChangeEvent<HTMLSelectElement>) => {
     if (!puzzleSongRewardsEnabled || !musicEnabled) return;
@@ -712,7 +787,6 @@ export const WeddingPhotoPuzzleSection: React.FC<WeddingPhotoPuzzleSectionProps>
       setSuggestSuccess("Thank you! We've added your song suggestion to our list.");
       setSuggestTitle('');
       setSuggestArtist('');
-      trackSongSuggestionSubmitted(true);
       return;
     }
 
@@ -783,18 +857,21 @@ export const WeddingPhotoPuzzleSection: React.FC<WeddingPhotoPuzzleSectionProps>
           imageUrl={puzzleImageUrl}
           coupleNames={coupleNames}
           onSolved={handlePuzzleSolved}
+          onBoardReset={clearPendingRewardScroll}
         />
 
         {/* Session-Persisted Musical Reward — Unlocked ONLY after completing the puzzle */}
         <AnimatePresence>
           {rewardUnlocked && (puzzleSongRewardsEnabled || songSuggestionsEnabled) && (
             <motion.div
+              ref={rewardCardRef}
+              id="puzzle-music-reward"
               key="puzzle-music-reward"
               initial={{ opacity: 0, y: 12 }}
               animate={{ opacity: 1, y: 0 }}
               exit={{ opacity: 0, y: 8 }}
               transition={{ duration: 0.4, ease: [0.16, 1, 0.3, 1] }}
-              className="mt-8 rounded-2xl border border-[#C5A04A]/50 bg-[#FAF7F0] p-5 min-[360px]:p-6 sm:p-8 shadow-[0_14px_36px_-14px_rgba(7,59,43,0.16)] space-y-5"
+              className="mt-8 scroll-mt-24 rounded-2xl border border-[#C5A04A]/50 bg-[#FAF7F0] p-5 min-[360px]:p-6 sm:p-8 shadow-[0_14px_36px_-14px_rgba(7,59,43,0.16)] space-y-5"
             >
               <div className="flex items-start gap-3.5">
                 <div className="w-10 h-10 rounded-xl bg-[#07543E] text-[#F3E5AB] flex items-center justify-center shrink-0 border border-[#C5A04A]/45">

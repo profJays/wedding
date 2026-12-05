@@ -1,9 +1,13 @@
 import crypto from 'node:crypto';
 import type {
   AnalyticsConnectionStatus,
+  AnalyticsCustomDimensionItem,
+  AnalyticsCustomDimensionState,
+  AnalyticsCustomDimensionsStatus,
   AnalyticsDateRange,
   AnalyticsDeviceMetric,
   AnalyticsErrorCode,
+  AnalyticsFunnelReportData,
   AnalyticsLocationMetric,
   AnalyticsOverviewMetrics,
   AnalyticsPageMetric,
@@ -19,12 +23,29 @@ import type {
   AnalyticsTrafficSourceMetric,
   AnalyticsWeddingExperienceMetric,
   AnalyticsWeeklySeriesPoint,
+  FunnelPathSummary,
   PublicAnalyticsConfig
 } from '../src/types.ts';
+import {
+  DIRECT_WEBSITE_STAGE_DEFS,
+  PRIMARY_FUNNEL_STAGE_DEFS,
+  SKIP_CHALLENGE_STAGE_DEFS,
+  aggregateWeeklyFunnelTrends,
+  buildEmptyDropOffSummary,
+  buildEmptyFunnelStages,
+  buildFunnelStageMetrics,
+  buildPeriodComparison,
+  computeDropOffSummary,
+  computePercent,
+  extractGa4FunnelStepCounts,
+  parseGa4TrendedFunnelRows,
+  type Ga4FunnelReportResponse
+} from './funnelEngine.ts';
 
 const GA4_READONLY_SCOPE = 'https://www.googleapis.com/auth/analytics.readonly';
 const GOOGLE_TOKEN_ENDPOINT = 'https://oauth2.googleapis.com/token';
 const GA4_DATA_API_BASE = 'https://analyticsdata.googleapis.com/v1beta';
+const GA4_DATA_API_ALPHA_BASE = 'https://analyticsdata.googleapis.com/v1alpha';
 const CANONICAL_SITE_URL = 'https://mary-joseph.com';
 
 const MEASUREMENT_ID_PATTERN = /^G-[A-Z0-9]{6,20}$/i;
@@ -32,6 +53,22 @@ const PROPERTY_ID_PATTERN = /^\d{5,20}$/;
 
 const REPORT_CACHE_TTL_MS = 60_000;
 const REALTIME_CACHE_TTL_MS = 15_000;
+const METADATA_CACHE_TTL_MS = 300_000;
+const FUNNEL_STEP_CONTINUITY_WINDOW = '1800s'; // 30-minute session continuity window
+
+type TrackedCustomDimensionParam = 'section_name' | 'interaction_status' | 'interaction_type';
+
+interface Ga4MetadataDimensionInfo {
+  apiName: string;
+  registeredInGa4: boolean;
+  uiName: string | null;
+}
+
+interface Ga4PropertyMetadataCheck {
+  metadataAvailable: boolean;
+  verifiedAt: string;
+  dimensions: Record<TrackedCustomDimensionParam, Ga4MetadataDimensionInfo>;
+}
 
 interface ServiceAccountCredentials {
   clientEmail: string;
@@ -58,7 +95,9 @@ interface CacheEntry<T> {
 
 let cachedServiceToken: TokenCacheEntry | null = null;
 const reportCache = new Map<AnalyticsDateRange, CacheEntry<AnalyticsReportData>>();
+const funnelCache = new Map<AnalyticsDateRange, CacheEntry<AnalyticsFunnelReportData>>();
 let realtimeCache: CacheEntry<AnalyticsRealtimeData> | null = null;
+const metadataCache = new Map<string, CacheEntry<Ga4PropertyMetadataCheck>>();
 
 interface Ga4Row {
   dimensionValues?: Array<{ value?: string }>;
@@ -530,6 +569,86 @@ async function runGa4Endpoint(
   return json;
 }
 
+async function fetchGa4PropertyMetadata(
+  propertyId: string,
+  accessToken: string,
+  forceRefresh = false
+): Promise<Ga4PropertyMetadataCheck> {
+  if (!forceRefresh) {
+    const cached = metadataCache.get(propertyId);
+    if (cached && Date.now() < cached.expiresAtMs) {
+      return cached.value;
+    }
+  }
+
+  const verifiedAt = new Date().toISOString();
+  const makeDefault = (metadataAvailable: boolean): Ga4PropertyMetadataCheck => ({
+    metadataAvailable,
+    verifiedAt,
+    dimensions: {
+      section_name: {
+        apiName: 'customEvent:section_name',
+        registeredInGa4: false,
+        uiName: null
+      },
+      interaction_status: {
+        apiName: 'customEvent:interaction_status',
+        registeredInGa4: false,
+        uiName: null
+      },
+      interaction_type: {
+        apiName: 'customEvent:interaction_type',
+        registeredInGa4: false,
+        uiName: null
+      }
+    }
+  });
+
+  try {
+    const url = `${GA4_DATA_API_BASE}/properties/${encodeURIComponent(propertyId)}/metadata`;
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        Accept: 'application/json'
+      }
+    });
+    if (!res.ok) {
+      return makeDefault(false);
+    }
+
+    const json = (await res.json().catch(() => ({}))) as {
+      dimensions?: Array<{
+        apiName?: string;
+        uiName?: string;
+        customDefinition?: boolean;
+      }>;
+    };
+
+    const result = makeDefault(true);
+    const dims = Array.isArray(json.dimensions) ? json.dimensions : [];
+    for (const param of ['section_name', 'interaction_status', 'interaction_type'] as const) {
+      const apiName = `customEvent:${param}`;
+      const match = dims.find((d) => d.apiName === apiName);
+      if (match) {
+        result.dimensions[param] = {
+          apiName,
+          registeredInGa4: true,
+          uiName: typeof match.uiName === 'string' && match.uiName.trim() ? match.uiName.trim() : null
+        };
+      }
+    }
+
+    metadataCache.set(propertyId, {
+      value: result,
+      expiresAtMs: Date.now() + METADATA_CACHE_TTL_MS
+    });
+    return result;
+  } catch {
+    return makeDefault(false);
+  }
+}
+
 function optionalNumVal(row: Ga4Row | undefined, metricIndex: number): number | null {
   if (!row || !Array.isArray(row.metricValues)) return null;
   const raw = row.metricValues[metricIndex]?.value;
@@ -673,7 +792,8 @@ function buildEmptySections(): AnalyticsSectionMetric[] {
     label: item.label,
     views: null,
     totalEngagementSeconds: null,
-    avgEngagementSeconds: null
+    avgEngagementSeconds: null,
+    engagementSharePct: null
   }));
 }
 
@@ -797,8 +917,13 @@ function buildUnavailableReport(
     trafficSources: [],
     sections: buildEmptySections(),
     sectionMetricsAvailable: false,
+    sectionMetricsState: 'not_registered',
+    sectionMetricsMessage: null,
     weddingExperience: buildEmptyWeddingExperience(),
-    interactionStatusAvailable: false
+    interactionStatusAvailable: false,
+    interactionStatusState: 'not_registered',
+    interactionStatusMessage: null,
+    customDimensionsStatus: null
   };
 }
 
@@ -808,78 +933,129 @@ function normalizeSectionKey(raw: string): AnalyticsSectionKey | null {
   return valid ? valid.key : null;
 }
 
+interface EventStatusCountBucket {
+  started: number;
+  completed: number;
+  failed: number;
+  unattributed: number;
+}
+
 function buildWeddingExperienceMetrics(
   eventTotals: Map<string, number>,
-  eventStatusCounts: Map<string, { started: number; completed: number; failed: number }> | null
+  eventStatusCounts: Map<string, EventStatusCountBucket> | null,
+  interactionStatusState: AnalyticsCustomDimensionState
 ): AnalyticsWeddingExperienceMetric[] {
   const count = (eventName: string): number => eventTotals.get(eventName) ?? 0;
-  const statusOf = (eventName: string, kind: 'started' | 'completed' | 'failed'): number | null => {
-    if (!eventStatusCounts) return null;
-    return eventStatusCounts.get(eventName)?.[kind] ?? 0;
+
+  // Resolves completed vs failed accurately without collapsing pre-registration empty-status
+  // events into 0 completed or fabricating 0 failed when status attribution is not yet processed.
+  const resolveOutcome = (
+    eventName: string
+  ): {
+    total: number;
+    completed: number;
+    failed: number | null;
+    unattributed: number;
+    hasStatusBreakdown: boolean;
+  } => {
+    const total = count(eventName);
+    if (interactionStatusState !== 'ready' || !eventStatusCounts) {
+      return {
+        total,
+        completed: total,
+        failed: null,
+        unattributed: total,
+        hasStatusBreakdown: false
+      };
+    }
+
+    const bucket = eventStatusCounts.get(eventName);
+    if (!bucket) {
+      return {
+        total,
+        completed: 0,
+        failed: 0,
+        unattributed: 0,
+        hasStatusBreakdown: true
+      };
+    }
+
+    // If this specific event only has pre-registration rows so far, keep the total intact
+    // and show failed as null rather than claiming 0 completed / 0 failed.
+    if (bucket.completed === 0 && bucket.failed === 0 && bucket.unattributed > 0) {
+      return {
+        total,
+        completed: bucket.unattributed,
+        failed: null,
+        unattributed: bucket.unattributed,
+        hasStatusBreakdown: false
+      };
+    }
+
+    return {
+      total,
+      completed: bucket.completed,
+      failed: bucket.failed,
+      unattributed: bucket.unattributed,
+      hasStatusBreakdown: true
+    };
+  };
+
+  const preRegSuffix = (unattributed: number, hasBreakdown: boolean): string => {
+    if (!hasBreakdown && unattributed > 0) {
+      return ' (pre-registration total; status breakdown applies to new events)';
+    }
+    if (hasBreakdown && unattributed > 0) {
+      return ` · +${unattributed.toLocaleString()} pre-registration`;
+    }
+    return '';
   };
 
   const inviteOpens = count('invitation_opened');
   const inviteClicks = count('invitation_entry_click');
 
   const challengeStarts = count('wedding_challenge_started');
-  const challengeCompleted =
-    statusOf('wedding_challenge_completed', 'completed') ?? count('wedding_challenge_completed');
-  const challengeFailed = statusOf('wedding_challenge_completed', 'failed');
+  const challengeOutcome = resolveOutcome('wedding_challenge_completed');
 
   const puzzleStarts = count('puzzle_started');
   const puzzleMoves = count('puzzle_move');
   const puzzleSolved = count('puzzle_completed');
 
-  const rewardSongTotal = count('puzzle_reward_song_selected');
-  const rewardSongCompleted =
-    statusOf('puzzle_reward_song_selected', 'completed') ?? rewardSongTotal;
-  const rewardSongFailed = statusOf('puzzle_reward_song_selected', 'failed');
-
-  const suggestionTotal = count('song_suggestion_submitted');
-  const suggestionCompleted =
-    statusOf('song_suggestion_submitted', 'completed') ?? suggestionTotal;
-  const suggestionFailed = statusOf('song_suggestion_submitted', 'failed');
+  const rewardSongOutcome = resolveOutcome('puzzle_reward_song_selected');
+  const suggestionOutcome = resolveOutcome('song_suggestion_submitted');
 
   const giftingViews = count('gifting_viewed');
-  const giftingCopyTotal = count('gifting_account_copied');
-  const giftingCopyCompleted =
-    statusOf('gifting_account_copied', 'completed') ?? giftingCopyTotal;
-  const giftingCopyFailed = statusOf('gifting_account_copied', 'failed');
+  const giftingCopyOutcome = resolveOutcome('gifting_account_copied');
 
   const rsvpOpened = count('rsvp_form_opened');
-  const rsvpSubmitTotal = count('rsvp_submitted');
-  const rsvpCompleted = statusOf('rsvp_submitted', 'completed') ?? rsvpSubmitTotal;
-  const rsvpFailed = statusOf('rsvp_submitted', 'failed');
+  const rsvpOutcome = resolveOutcome('rsvp_submitted');
 
   const galleryViews = count('gallery_viewed');
   const uploadInitiated = count('guest_upload_initiated');
-  const uploadTotal = count('guest_upload_completed');
-  const uploadCompleted = statusOf('guest_upload_completed', 'completed') ?? uploadTotal;
-  const uploadFailed = statusOf('guest_upload_completed', 'failed');
+  const uploadOutcome = resolveOutcome('guest_upload_completed');
 
   return [
     {
       key: 'digital_invitation',
       category: 'Digital Invitation',
       label: 'Digital Invitation Opened & Entry Clicked',
-      clicksOrStarted: inviteClicks,
-      completed: inviteOpens,
-      failed: 0,
+      clicksOrStarted: inviteOpens,
+      completed: inviteClicks,
+      failed: null,
       totalEvents: inviteOpens + inviteClicks,
-      detailNote: `${inviteOpens.toLocaleString()} envelope opens · ${inviteClicks.toLocaleString()} entry button clicks`
+      detailNote: `${inviteOpens.toLocaleString()} envelope opens · ${inviteClicks.toLocaleString()} entry clicks`
     },
     {
       key: 'wedding_challenge',
       category: 'Wedding Challenge',
       label: 'Wedding Challenge Started & Completed',
       clicksOrStarted: challengeStarts,
-      completed: challengeCompleted,
-      failed: challengeFailed,
-      totalEvents: challengeStarts + count('wedding_challenge_completed'),
-      detailNote:
-        challengeFailed !== null
-          ? `${challengeStarts.toLocaleString()} started · ${challengeCompleted.toLocaleString()} passed · ${challengeFailed.toLocaleString()} uninvited`
-          : `${challengeStarts.toLocaleString()} started · ${count('wedding_challenge_completed').toLocaleString()} finished`
+      completed: challengeOutcome.completed,
+      failed: challengeOutcome.failed,
+      totalEvents: challengeStarts + challengeOutcome.total,
+      detailNote: challengeOutcome.hasStatusBreakdown
+        ? `${challengeStarts.toLocaleString()} started · ${challengeOutcome.completed.toLocaleString()} passed · ${(challengeOutcome.failed ?? 0).toLocaleString()} uninvited${preRegSuffix(challengeOutcome.unattributed, true)}`
+        : `${challengeStarts.toLocaleString()} started · ${challengeOutcome.total.toLocaleString()} finished${preRegSuffix(challengeOutcome.unattributed, false)}`
     },
     {
       key: 'photo_puzzle',
@@ -887,7 +1063,7 @@ function buildWeddingExperienceMetrics(
       label: 'Photo Puzzle Started, Moves & Completed',
       clicksOrStarted: puzzleStarts,
       completed: puzzleSolved,
-      failed: 0,
+      failed: null,
       totalEvents: puzzleStarts + puzzleMoves + puzzleSolved,
       detailNote: `${puzzleStarts.toLocaleString()} started · ${puzzleMoves.toLocaleString()} tile moves · ${puzzleSolved.toLocaleString()} solved`
     },
@@ -895,57 +1071,61 @@ function buildWeddingExperienceMetrics(
       key: 'puzzle_song_reward',
       category: 'Music & Songs',
       label: 'Puzzle Reward Songs Selected',
-      clicksOrStarted: rewardSongTotal,
-      completed: rewardSongCompleted,
-      failed: rewardSongFailed,
-      totalEvents: rewardSongTotal,
-      detailNote: `${rewardSongTotal.toLocaleString()} reward track selections`
+      clicksOrStarted: rewardSongOutcome.total,
+      completed: rewardSongOutcome.completed,
+      failed: rewardSongOutcome.failed,
+      totalEvents: rewardSongOutcome.total,
+      detailNote: rewardSongOutcome.hasStatusBreakdown
+        ? `${rewardSongOutcome.completed.toLocaleString()} played/queued · ${(rewardSongOutcome.failed ?? 0).toLocaleString()} playback blocked${preRegSuffix(rewardSongOutcome.unattributed, true)}`
+        : `${rewardSongOutcome.total.toLocaleString()} reward track selections${preRegSuffix(rewardSongOutcome.unattributed, false)}`
     },
     {
       key: 'song_suggestions',
       category: 'Music & Songs',
       label: 'Song Suggestions Submitted',
-      clicksOrStarted: suggestionTotal,
-      completed: suggestionCompleted,
-      failed: suggestionFailed,
-      totalEvents: suggestionTotal,
-      detailNote:
-        suggestionFailed !== null
-          ? `${suggestionCompleted.toLocaleString()} succeeded · ${suggestionFailed.toLocaleString()} failed`
-          : `${suggestionTotal.toLocaleString()} submissions recorded`
+      clicksOrStarted: suggestionOutcome.total,
+      completed: suggestionOutcome.completed,
+      failed: suggestionOutcome.failed,
+      totalEvents: suggestionOutcome.total,
+      detailNote: suggestionOutcome.hasStatusBreakdown
+        ? `${suggestionOutcome.completed.toLocaleString()} succeeded · ${(suggestionOutcome.failed ?? 0).toLocaleString()} failed${preRegSuffix(suggestionOutcome.unattributed, true)}`
+        : `${suggestionOutcome.total.toLocaleString()} submissions recorded${preRegSuffix(suggestionOutcome.unattributed, false)}`
     },
     {
       key: 'gifting',
       category: 'Gifting',
       label: 'Gifting Viewed & Account Details Copied',
       clicksOrStarted: giftingViews,
-      completed: giftingCopyCompleted,
-      failed: giftingCopyFailed,
-      totalEvents: giftingViews + giftingCopyTotal,
-      detailNote: `${giftingViews.toLocaleString()} section views · ${giftingCopyCompleted.toLocaleString()} account copies`
+      completed: giftingCopyOutcome.completed,
+      failed: giftingCopyOutcome.failed,
+      totalEvents: giftingViews + giftingCopyOutcome.total,
+      detailNote: giftingCopyOutcome.hasStatusBreakdown
+        ? `${giftingViews.toLocaleString()} section views · ${giftingCopyOutcome.completed.toLocaleString()} copied · ${(giftingCopyOutcome.failed ?? 0).toLocaleString()} copy failed${preRegSuffix(giftingCopyOutcome.unattributed, true)}`
+        : `${giftingViews.toLocaleString()} section views · ${giftingCopyOutcome.total.toLocaleString()} account copies${preRegSuffix(giftingCopyOutcome.unattributed, false)}`
     },
     {
       key: 'rsvp',
       category: 'RSVP',
       label: 'RSVP Form Opened & Submitted',
       clicksOrStarted: rsvpOpened,
-      completed: rsvpCompleted,
-      failed: rsvpFailed,
-      totalEvents: rsvpOpened + rsvpSubmitTotal,
-      detailNote:
-        rsvpFailed !== null
-          ? `${rsvpOpened.toLocaleString()} opened · ${rsvpCompleted.toLocaleString()} submitted · ${rsvpFailed.toLocaleString()} failed`
-          : `${rsvpOpened.toLocaleString()} opened · ${rsvpSubmitTotal.toLocaleString()} submitted`
+      completed: rsvpOutcome.completed,
+      failed: rsvpOutcome.failed,
+      totalEvents: rsvpOpened + rsvpOutcome.total,
+      detailNote: rsvpOutcome.hasStatusBreakdown
+        ? `${rsvpOpened.toLocaleString()} opened · ${rsvpOutcome.completed.toLocaleString()} submitted · ${(rsvpOutcome.failed ?? 0).toLocaleString()} failed${preRegSuffix(rsvpOutcome.unattributed, true)}`
+        : `${rsvpOpened.toLocaleString()} opened · ${rsvpOutcome.total.toLocaleString()} submitted${preRegSuffix(rsvpOutcome.unattributed, false)}`
     },
     {
       key: 'gallery_uploads',
       category: 'Gallery & Uploads',
       label: 'Gallery Viewed & Guest Media Uploads',
       clicksOrStarted: uploadInitiated,
-      completed: uploadCompleted,
-      failed: uploadFailed,
-      totalEvents: galleryViews + uploadInitiated + uploadTotal,
-      detailNote: `${galleryViews.toLocaleString()} gallery views · ${uploadInitiated.toLocaleString()} upload batches started`
+      completed: uploadOutcome.completed,
+      failed: uploadOutcome.failed,
+      totalEvents: galleryViews + uploadInitiated + uploadOutcome.total,
+      detailNote: uploadOutcome.hasStatusBreakdown
+        ? `${galleryViews.toLocaleString()} gallery views · ${uploadInitiated.toLocaleString()} started · ${uploadOutcome.completed.toLocaleString()} succeeded · ${(uploadOutcome.failed ?? 0).toLocaleString()} failed${preRegSuffix(uploadOutcome.unattributed, true)}`
+        : `${galleryViews.toLocaleString()} gallery views · ${uploadInitiated.toLocaleString()} upload batches started · ${uploadOutcome.total.toLocaleString()} completed${preRegSuffix(uploadOutcome.unattributed, false)}`
     }
   ];
 }
@@ -1151,7 +1331,7 @@ export async function fetchAnalyticsDashboardReport(
     const accessToken = await getGa4AccessToken(creds);
     const projectId = creds.projectId;
 
-    // Core GA4 Data API queries (always valid on any standard GA4 property)
+    // Core GA4 Data API queries (always valid on any standard GA4 property) + property metadata check
     const [
       overviewRes,
       dailyRes,
@@ -1159,7 +1339,8 @@ export async function fetchAnalyticsDashboardReport(
       devicesRes,
       locationsRes,
       sourcesRes,
-      eventsRes
+      eventsRes,
+      propertyMetadata
     ] = await Promise.all([
       runGa4Endpoint(
         propertyId,
@@ -1266,90 +1447,255 @@ export async function fetchAnalyticsDashboardReport(
         },
         accessToken,
         projectId
-      )
+      ),
+      fetchGa4PropertyMetadata(propertyId, accessToken, forceRefresh)
     ]);
 
-    // Optional custom-dimension queries (gracefully degraded if user has not yet registered custom dimensions in GA4 Admin)
-    let sectionMetricsAvailable = false;
-    let customDimensionsRegistered = false;
+    // Custom-dimension queries — verified against GA4 property /metadata so we accurately
+    // distinguish unregistered dimensions vs. registered dimensions awaiting post-registration processing.
+    let sectionDimRegistered = propertyMetadata.metadataAvailable
+      ? propertyMetadata.dimensions.section_name.registeredInGa4
+      : false;
+    let statusDimRegistered = propertyMetadata.metadataAvailable
+      ? propertyMetadata.dimensions.interaction_status.registeredInGa4
+      : false;
+    let typeDimRegistered = propertyMetadata.metadataAvailable
+      ? propertyMetadata.dimensions.interaction_type.registeredInGa4
+      : false;
+
     const sectionViewsMap = new Map<AnalyticsSectionKey, number>();
     const sectionEngagementTotalSecMap = new Map<AnalyticsSectionKey, number>();
     const sectionEngagementCountMap = new Map<AnalyticsSectionKey, number>();
+    let populatedSectionRowCount = 0;
+    let unattributedSectionEventCount = 0;
 
-    try {
-      const sectionRes = await runGa4Endpoint(
-        propertyId,
-        'runReport',
-        {
-          dateRanges,
-          dimensions: [{ name: 'eventName' }, { name: 'customEvent:section_name' }],
-          metrics: [{ name: 'eventCount' }, { name: 'eventValue' }],
-          dimensionFilter: {
-            filter: {
-              fieldName: 'eventName',
-              inListFilter: { values: ['section_view', 'section_engagement'] }
+    let eventStatusCounts: Map<string, EventStatusCountBucket> | null = null;
+    let populatedStatusRowCount = 0;
+    let unattributedStatusEventCount = 0;
+
+    let populatedTypeRowCount = 0;
+    let unattributedTypeEventCount = 0;
+
+    const shouldQuerySection = !propertyMetadata.metadataAvailable || sectionDimRegistered;
+    const shouldQueryStatus = !propertyMetadata.metadataAvailable || statusDimRegistered;
+    const shouldQueryType = !propertyMetadata.metadataAvailable || typeDimRegistered;
+
+    await Promise.all([
+      (async () => {
+        if (!shouldQuerySection) return;
+        try {
+          const sectionRes = await runGa4Endpoint(
+            propertyId,
+            'runReport',
+            {
+              dateRanges,
+              dimensions: [{ name: 'eventName' }, { name: 'customEvent:section_name' }],
+              metrics: [{ name: 'eventCount' }, { name: 'eventValue' }],
+              dimensionFilter: {
+                filter: {
+                  fieldName: 'eventName',
+                  inListFilter: { values: ['section_view', 'section_engagement'] }
+                }
+              },
+              limit: 150
+            },
+            accessToken,
+            projectId
+          );
+          sectionDimRegistered = true;
+
+          for (const row of sectionRes.rows || []) {
+            const evt = dimVal(row, 0, '');
+            const rawSection = (row?.dimensionValues?.[1]?.value || '').trim();
+            const cnt = numVal(row, 0);
+            const val = numVal(row, 1);
+
+            if (!rawSection || rawSection === '(not set)') {
+              unattributedSectionEventCount += cnt;
+              continue;
             }
-          },
-          limit: 100
-        },
-        accessToken
-      );
-      sectionMetricsAvailable = true;
-      customDimensionsRegistered = true;
-
-      for (const row of sectionRes.rows || []) {
-        const evt = dimVal(row, 0, '');
-        const key = normalizeSectionKey(dimVal(row, 1, ''));
-        if (!key) continue;
-        const cnt = numVal(row, 0);
-        const val = numVal(row, 1);
-        if (evt === 'section_view') {
-          sectionViewsMap.set(key, (sectionViewsMap.get(key) || 0) + cnt);
-        } else if (evt === 'section_engagement') {
-          sectionEngagementTotalSecMap.set(key, (sectionEngagementTotalSecMap.get(key) || 0) + val);
-          sectionEngagementCountMap.set(key, (sectionEngagementCountMap.get(key) || 0) + cnt);
+            const key = normalizeSectionKey(rawSection);
+            if (!key) {
+              unattributedSectionEventCount += cnt;
+              continue;
+            }
+            populatedSectionRowCount += 1;
+            if (evt === 'section_view') {
+              sectionViewsMap.set(key, (sectionViewsMap.get(key) || 0) + cnt);
+            } else if (evt === 'section_engagement') {
+              sectionEngagementTotalSecMap.set(
+                key,
+                (sectionEngagementTotalSecMap.get(key) || 0) + val
+              );
+              sectionEngagementCountMap.set(
+                key,
+                (sectionEngagementCountMap.get(key) || 0) + cnt
+              );
+            }
+          }
+        } catch (customErr) {
+          if (customErr instanceof Ga4ApiError && customErr.code === 'invalid_argument') {
+            sectionDimRegistered = false;
+          }
         }
-      }
-    } catch (customErr) {
-      if (!(customErr instanceof Ga4ApiError && customErr.code === 'invalid_argument')) {
-        // Non-schema error — still keep core report functional
-        sectionMetricsAvailable = false;
-      }
-    }
+      })(),
+      (async () => {
+        if (!shouldQueryStatus) return;
+        try {
+          const statusRes = await runGa4Endpoint(
+            propertyId,
+            'runReport',
+            {
+              dateRanges,
+              dimensions: [{ name: 'eventName' }, { name: 'customEvent:interaction_status' }],
+              metrics: [{ name: 'eventCount' }],
+              limit: 200
+            },
+            accessToken,
+            projectId
+          );
+          statusDimRegistered = true;
+          eventStatusCounts = new Map();
 
-    let interactionStatusAvailable = false;
-    let eventStatusCounts: Map<string, { started: number; completed: number; failed: number }> | null =
-      null;
+          for (const row of statusRes.rows || []) {
+            const evt = dimVal(row, 0, '');
+            const rawSt = (row?.dimensionValues?.[1]?.value || '').trim().toLowerCase();
+            const cnt = numVal(row, 0);
+            if (!evt) continue;
 
-    try {
-      const statusRes = await runGa4Endpoint(
-        propertyId,
-        'runReport',
-        {
-          dateRanges,
-          dimensions: [{ name: 'eventName' }, { name: 'customEvent:interaction_status' }],
-          metrics: [{ name: 'eventCount' }],
-          limit: 150
-        },
-        accessToken
-      );
-      interactionStatusAvailable = true;
-      eventStatusCounts = new Map();
-      for (const row of statusRes.rows || []) {
-        const evt = dimVal(row, 0, '');
-        const st = dimVal(row, 1, '').toLowerCase();
-        const cnt = numVal(row, 0);
-        if (!evt) continue;
-        const entry = eventStatusCounts.get(evt) || { started: 0, completed: 0, failed: 0 };
-        if (st === 'started') entry.started += cnt;
-        else if (st === 'completed') entry.completed += cnt;
-        else if (st === 'failed') entry.failed += cnt;
-        eventStatusCounts.set(evt, entry);
+            const entry = eventStatusCounts.get(evt) || {
+              started: 0,
+              completed: 0,
+              failed: 0,
+              unattributed: 0
+            };
+            if (rawSt === 'started') {
+              entry.started += cnt;
+              populatedStatusRowCount += 1;
+            } else if (rawSt === 'completed') {
+              entry.completed += cnt;
+              populatedStatusRowCount += 1;
+            } else if (rawSt === 'failed') {
+              entry.failed += cnt;
+              populatedStatusRowCount += 1;
+            } else {
+              entry.unattributed += cnt;
+              unattributedStatusEventCount += cnt;
+            }
+            eventStatusCounts.set(evt, entry);
+          }
+        } catch (statusErr) {
+          if (statusErr instanceof Ga4ApiError && statusErr.code === 'invalid_argument') {
+            statusDimRegistered = false;
+          }
+          eventStatusCounts = null;
+        }
+      })(),
+      (async () => {
+        if (!shouldQueryType) return;
+        try {
+          const typeRes = await runGa4Endpoint(
+            propertyId,
+            'runReport',
+            {
+              dateRanges,
+              dimensions: [{ name: 'customEvent:interaction_type' }],
+              metrics: [{ name: 'eventCount' }],
+              limit: 50
+            },
+            accessToken,
+            projectId
+          );
+          typeDimRegistered = true;
+
+          for (const row of typeRes.rows || []) {
+            const rawType = (row?.dimensionValues?.[0]?.value || '').trim().toLowerCase();
+            const cnt = numVal(row, 0);
+            if (!rawType || rawType === '(not set)') {
+              unattributedTypeEventCount += cnt;
+            } else {
+              populatedTypeRowCount += 1;
+            }
+          }
+        } catch (typeErr) {
+          if (typeErr instanceof Ga4ApiError && typeErr.code === 'invalid_argument') {
+            typeDimRegistered = false;
+          }
+        }
+      })()
+    ]);
+
+    const customDimensionsItems: AnalyticsCustomDimensionItem[] = [
+      {
+        parameterName: 'section_name',
+        apiName: 'customEvent:section_name',
+        registeredInGa4: sectionDimRegistered,
+        uiName: propertyMetadata.dimensions.section_name.uiName,
+        dataPopulated: populatedSectionRowCount > 0,
+        populatedRowCount: populatedSectionRowCount,
+        unattributedEventCount: unattributedSectionEventCount
+      },
+      {
+        parameterName: 'interaction_status',
+        apiName: 'customEvent:interaction_status',
+        registeredInGa4: statusDimRegistered,
+        uiName: propertyMetadata.dimensions.interaction_status.uiName,
+        dataPopulated: populatedStatusRowCount > 0,
+        populatedRowCount: populatedStatusRowCount,
+        unattributedEventCount: unattributedStatusEventCount
+      },
+      {
+        parameterName: 'interaction_type',
+        apiName: 'customEvent:interaction_type',
+        registeredInGa4: typeDimRegistered,
+        uiName: propertyMetadata.dimensions.interaction_type.uiName,
+        dataPopulated: populatedTypeRowCount > 0,
+        populatedRowCount: populatedTypeRowCount,
+        unattributedEventCount: unattributedTypeEventCount
       }
-    } catch {
-      interactionStatusAvailable = false;
-      eventStatusCounts = null;
-    }
+    ];
+
+    const customDimensionsRegistered =
+      sectionDimRegistered && statusDimRegistered && typeDimRegistered;
+
+    const customDimensionsStatus: AnalyticsCustomDimensionsStatus = {
+      verifiedAt: propertyMetadata.verifiedAt,
+      metadataAvailable: propertyMetadata.metadataAvailable,
+      allRegistered: customDimensionsRegistered,
+      dimensions: customDimensionsItems
+    };
+
+    const sectionMetricsState: AnalyticsCustomDimensionState = !sectionDimRegistered
+      ? 'not_registered'
+      : populatedSectionRowCount > 0
+      ? 'ready'
+      : 'awaiting_data';
+
+    const sectionMetricsAvailable = sectionMetricsState === 'ready';
+    const sectionMetricsMessage =
+      sectionMetricsState === 'not_registered'
+        ? 'The event-scoped custom dimension section_name is not yet registered in GA4 Admin → Custom definitions.'
+        : sectionMetricsState === 'awaiting_data'
+        ? unattributedSectionEventCount > 0
+          ? `section_name is registered in GA4 Property ${propertyId}, and ${unattributedSectionEventCount.toLocaleString()} section events exist in this date range — however GA4 custom dimensions are not retroactive. Pre-registration events have empty section_name values, and newly received post-registration events typically take 4–24 hours to appear in standard reports.`
+          : `section_name is registered in GA4 Property ${propertyId}, and GA4 has not yet processed section_name values for this date range (standard GA4 processing takes 4–24 hours after new visits arrive).`
+        : null;
+
+    const interactionStatusState: AnalyticsCustomDimensionState = !statusDimRegistered
+      ? 'not_registered'
+      : populatedStatusRowCount > 0
+      ? 'ready'
+      : 'awaiting_data';
+
+    const interactionStatusAvailable = interactionStatusState === 'ready';
+    const interactionStatusMessage =
+      interactionStatusState === 'not_registered'
+        ? 'The event-scoped custom dimension interaction_status is not yet registered in GA4 Admin → Custom definitions.'
+        : interactionStatusState === 'awaiting_data'
+        ? unattributedStatusEventCount > 0
+          ? `interaction_status is registered in GA4 Property ${propertyId}, but GA4 custom dimensions are not retroactive. Total event counts below reflect recorded events; started / completed / failed splits will populate automatically as post-registration events finish GA4 standard processing (4–24 hours).`
+          : `interaction_status is registered in GA4 Property ${propertyId} and awaiting processed post-registration interaction events (4–24 hours).`
+        : null;
 
     // Lightweight Realtime 30m check (reuses fresh cache when available) to distinguish
     // GA4 intraday/standard report processing delay from genuine zero activity.
@@ -1444,8 +1790,17 @@ export async function fetchAnalyticsDashboardReport(
         trafficSources: [],
         sections: buildEmptySections(),
         sectionMetricsAvailable: false,
+        sectionMetricsState: sectionDimRegistered ? 'processing_delay' : 'not_registered',
+        sectionMetricsMessage: sectionDimRegistered
+          ? 'section_name is registered in GA4 and awaiting standard report processing.'
+          : sectionMetricsMessage,
         weddingExperience: buildEmptyWeddingExperience('Awaiting GA4 standard report processing'),
-        interactionStatusAvailable: false
+        interactionStatusAvailable: false,
+        interactionStatusState: statusDimRegistered ? 'processing_delay' : 'not_registered',
+        interactionStatusMessage: statusDimRegistered
+          ? 'interaction_status is registered in GA4 and awaiting standard report processing.'
+          : interactionStatusMessage,
+        customDimensionsStatus
       };
 
       reportCache.set(range, {
@@ -1539,23 +1894,39 @@ export async function fetchAnalyticsDashboardReport(
       }
     }
 
+    const totalAllSectionsEngagementSec = sectionMetricsAvailable
+      ? SECTION_CATALOG.reduce(
+          (sum, item) => sum + Math.round(sectionEngagementTotalSecMap.get(item.key) ?? 0),
+          0
+        )
+      : 0;
+
     const sections: AnalyticsSectionMetric[] = sectionMetricsAvailable
       ? SECTION_CATALOG.map((item) => {
           const views = sectionViewsMap.get(item.key) ?? 0;
           const totalSec = Math.round(sectionEngagementTotalSecMap.get(item.key) ?? 0);
           const engSamples = sectionEngagementCountMap.get(item.key) ?? 0;
           const denom = views > 0 ? views : engSamples;
+          const engagementSharePct =
+            totalAllSectionsEngagementSec > 0
+              ? Math.round((totalSec / totalAllSectionsEngagementSec) * 1000) / 10
+              : 0;
           return {
             sectionKey: item.key,
             label: item.label,
             views,
             totalEngagementSeconds: totalSec,
-            avgEngagementSeconds: denom > 0 ? Math.round(totalSec / denom) : 0
+            avgEngagementSeconds: denom > 0 ? Math.round(totalSec / denom) : 0,
+            engagementSharePct
           };
         })
       : buildEmptySections();
 
-    const weddingExperience = buildWeddingExperienceMetrics(eventTotals, eventStatusCounts);
+    const weddingExperience = buildWeddingExperienceMetrics(
+      eventTotals,
+      eventStatusCounts,
+      interactionStatusState
+    );
 
     const status = getAnalyticsConnectionStatus({
       customDimensionsRegistered,
@@ -1599,8 +1970,13 @@ export async function fetchAnalyticsDashboardReport(
       trafficSources,
       sections,
       sectionMetricsAvailable,
+      sectionMetricsState,
+      sectionMetricsMessage,
       weddingExperience,
-      interactionStatusAvailable
+      interactionStatusAvailable,
+      interactionStatusState,
+      interactionStatusMessage,
+      customDimensionsStatus
     };
 
     reportCache.set(range, { value: report, expiresAtMs: Date.now() + REPORT_CACHE_TTL_MS });
@@ -1614,5 +1990,838 @@ export async function fetchAnalyticsDashboardReport(
       activationUrl: gaErr?.activationUrl ?? null
     });
     return buildUnavailableReport(range, status);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Guest Journey Funnel & Conversion Analytics (GA4 Data API v1alpha runFunnelReport)
+// ---------------------------------------------------------------------------
+async function runGa4FunnelEndpoint(
+  propertyId: string,
+  payload: Record<string, unknown>,
+  accessToken: string,
+  serviceAccountProjectId: string | null = null
+): Promise<Ga4FunnelReportResponse> {
+  const url = `${GA4_DATA_API_ALPHA_BASE}/properties/${encodeURIComponent(propertyId)}:runFunnelReport`;
+  const res = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(payload)
+  });
+
+  const json = (await res.json().catch(() => ({}))) as Ga4FunnelReportResponse;
+  if (!res.ok) {
+    const apiMsg = json.error?.message || `GA4 Funnel API returned HTTP ${res.status}`;
+    const apiStatus = (json.error?.status || '').toUpperCase();
+    if (res.status === 401 || apiStatus === 'UNAUTHENTICATED') {
+      throw new Ga4ApiError(
+        'Google rejected the GA4 service account access token for Funnel Reporting.',
+        'invalid_credentials',
+        401
+      );
+    }
+    if (res.status === 403 || apiStatus === 'PERMISSION_DENIED') {
+      throw new Ga4ApiError(
+        `The analytics service account lacks access to GA4 Funnel Reporting on Property ${maskIdentifier(propertyId, 3, 3)} (${serviceAccountProjectId || 'configured project'}).`,
+        'permission_denied',
+        403
+      );
+    }
+    if (res.status === 429 || apiStatus === 'RESOURCE_EXHAUSTED') {
+      throw new Ga4ApiError(
+        'Google Analytics Funnel API quota limit was reached temporarily. Reports will resume shortly.',
+        'quota_exceeded',
+        429
+      );
+    }
+    if (res.status === 400 || apiStatus === 'INVALID_ARGUMENT') {
+      throw new Ga4ApiError(apiMsg, 'invalid_argument', 400);
+    }
+    throw new Ga4ApiError(apiMsg, 'api_error', res.status);
+  }
+  return json;
+}
+
+function getComparisonDateRangeSpec(
+  range: AnalyticsDateRange
+): { startDate: string; endDate: string } | null {
+  switch (range) {
+    case 'today':
+      return { startDate: 'yesterday', endDate: 'yesterday' };
+    case '7d':
+      return { startDate: '13daysAgo', endDate: '7daysAgo' };
+    case '30d':
+      return { startDate: '59daysAgo', endDate: '30daysAgo' };
+    case 'all':
+      return null;
+  }
+}
+
+function resolveComparisonDateRangeApplied(
+  range: AnalyticsDateRange,
+  timeZone: string
+): {
+  startDate: string;
+  endDate: string;
+  resolvedStartDate: string;
+  resolvedEndDate: string;
+} | null {
+  const spec = getComparisonDateRangeSpec(range);
+  if (!spec) return null;
+  const now = new Date();
+  const shiftDays = (daysAgo: number): string =>
+    formatDateInTimeZone(new Date(now.getTime() - daysAgo * 86_400_000), timeZone);
+
+  if (range === 'today') {
+    const yest = shiftDays(1);
+    return { ...spec, resolvedStartDate: yest, resolvedEndDate: yest };
+  }
+  if (range === '7d') {
+    return { ...spec, resolvedStartDate: shiftDays(13), resolvedEndDate: shiftDays(7) };
+  }
+  if (range === '30d') {
+    return { ...spec, resolvedStartDate: shiftDays(59), resolvedEndDate: shiftDays(30) };
+  }
+  return null;
+}
+
+function buildFunnelEventStepFilter(
+  eventName: string,
+  requireCompletedStatus: boolean
+): Record<string, unknown> {
+  if (!requireCompletedStatus) {
+    return { funnelEventFilter: { eventName } };
+  }
+  return {
+    andGroup: {
+      expressions: [
+        { funnelEventFilter: { eventName } },
+        {
+          funnelFieldFilter: {
+            fieldName: 'customEvent:interaction_status',
+            stringFilter: { matchType: 'EXACT', value: 'completed' }
+          }
+        }
+      ]
+    }
+  };
+}
+
+function buildMainWebsiteLandingStepFilter(): Record<string, unknown> {
+  return {
+    andGroup: {
+      expressions: [
+        { funnelEventFilter: { eventName: 'page_view' } },
+        {
+          funnelFieldFilter: {
+            fieldName: 'unifiedPagePathScreen',
+            stringFilter: { matchType: 'EXACT', value: '/' }
+          }
+        }
+      ]
+    }
+  };
+}
+
+function buildUnavailableFunnelReport(
+  range: AnalyticsDateRange,
+  status: AnalyticsConnectionStatus
+): AnalyticsFunnelReportData {
+  return {
+    available: false,
+    dataState: 'unavailable',
+    dataStateMessage: status.errorMessage,
+    propertyTimeZone: null,
+    dateRangeApplied: null,
+    comparisonDateRange: null,
+    range,
+    fetchedAt: new Date().toISOString(),
+    cached: false,
+    status,
+    processingGuardActive: false,
+    processingGuardMessage: null,
+    statusFilterMode: 'strict_completed_only',
+    attributionMethodology:
+      'Ordered closed-funnel attribution via GA4 Data API v1alpha runFunnelReport (30-minute inter-step continuity window).',
+    limitations: [],
+    primaryFunnel: buildEmptyFunnelStages(PRIMARY_FUNNEL_STAGE_DEFS),
+    paths: [],
+    dropOff: buildEmptyDropOffSummary(),
+    dailyTrends: [],
+    weeklyTrends: [],
+    comparison: null,
+    challengeSkippedEventCount: null
+  };
+}
+
+export async function fetchAnalyticsFunnelReport(
+  range: AnalyticsDateRange,
+  forceRefresh = false
+): Promise<AnalyticsFunnelReportData> {
+  if (!forceRefresh) {
+    const existing = funnelCache.get(range);
+    if (existing && Date.now() < existing.expiresAtMs) {
+      return { ...existing.value, cached: true };
+    }
+  }
+
+  const propertyId = readPropertyId();
+  const { credentials: creds } = readServiceAccountCredentialsResult();
+  if (!propertyId || !creds) {
+    return buildUnavailableFunnelReport(range, getAnalyticsConnectionStatus());
+  }
+
+  const currentSpec = getDateRangeSpec(range);
+  const previousSpec = getComparisonDateRangeSpec(range);
+  const hasComparison = Boolean(previousSpec);
+
+  const funnelDateRanges = previousSpec
+    ? [
+        { ...currentSpec, name: 'current' },
+        { ...previousSpec, name: 'previous' }
+      ]
+    : [{ ...currentSpec, name: 'current' }];
+
+  try {
+    const accessToken = await getGa4AccessToken(creds);
+    const projectId = creds.projectId;
+
+    // 1. Check metadata + whether customEvent:interaction_status has processed values yet,
+    //    plus stage-level sessions (v1beta) and Realtime 30m activity (for processing guard).
+    const [propertyMetadata, stageSessionsRes, mainPageSessionsRes, statusPopCheckRes, realtimeSummary] =
+      await Promise.all([
+        fetchGa4PropertyMetadata(propertyId, accessToken, forceRefresh),
+        runGa4Endpoint(
+          propertyId,
+          'runReport',
+          {
+            dateRanges: [currentSpec],
+            dimensions: [{ name: 'eventName' }],
+            metrics: [{ name: 'sessions' }, { name: 'activeUsers' }, { name: 'eventCount' }],
+            dimensionFilter: {
+              filter: {
+                fieldName: 'eventName',
+                inListFilter: {
+                  values: [
+                    'invitation_opened',
+                    'invitation_entry_click',
+                    'wedding_challenge_completed',
+                    'wedding_challenge_skipped',
+                    'rsvp_form_opened',
+                    'rsvp_submitted'
+                  ]
+                }
+              }
+            },
+            limit: 25
+          },
+          accessToken,
+          projectId
+        ),
+        runGa4Endpoint(
+          propertyId,
+          'runReport',
+          {
+            dateRanges: [currentSpec],
+            dimensions: [{ name: 'pagePath' }],
+            metrics: [{ name: 'sessions' }, { name: 'activeUsers' }, { name: 'screenPageViews' }],
+            dimensionFilter: {
+              filter: {
+                fieldName: 'pagePath',
+                stringFilter: { matchType: 'EXACT', value: '/' }
+              }
+            },
+            limit: 5
+          },
+          accessToken,
+          projectId
+        ),
+        (async () => {
+          try {
+            return await runGa4Endpoint(
+              propertyId,
+              'runReport',
+              {
+                dateRanges: [currentSpec],
+                dimensions: [{ name: 'eventName' }, { name: 'customEvent:interaction_status' }],
+                metrics: [{ name: 'eventCount' }],
+                dimensionFilter: {
+                  filter: {
+                    fieldName: 'eventName',
+                    inListFilter: { values: ['wedding_challenge_completed', 'rsvp_submitted'] }
+                  }
+                },
+                limit: 30
+              },
+              accessToken,
+              projectId
+            );
+          } catch {
+            return null;
+          }
+        })(),
+        (async () => {
+          if (
+            realtimeCache &&
+            Date.now() < realtimeCache.expiresAtMs &&
+            realtimeCache.value.available
+          ) {
+            return {
+              activeUsers30m: realtimeCache.value.activeUsersLast30Min ?? 0,
+              pageViews30m: realtimeCache.value.pageViewsLast30Min ?? 0,
+              events30m: realtimeCache.value.eventsLast30Min ?? 0
+            };
+          }
+          try {
+            const rtCheck = await runGa4Endpoint(
+              propertyId,
+              'runRealtimeReport',
+              {
+                minuteRanges: [{ name: 'last30m', startMinutesAgo: 29, endMinutesAgo: 0 }],
+                metrics: [
+                  { name: 'activeUsers' },
+                  { name: 'screenPageViews' },
+                  { name: 'eventCount' }
+                ]
+              },
+              accessToken,
+              projectId
+            );
+            return {
+              activeUsers30m: numVal(rtCheck.rows?.[0], 0),
+              pageViews30m: numVal(rtCheck.rows?.[0], 1),
+              events30m: numVal(rtCheck.rows?.[0], 2)
+            };
+          } catch {
+            return null;
+          }
+        })()
+      ]);
+
+    const propertyTimeZone =
+      stageSessionsRes.metadata?.timeZone ||
+      mainPageSessionsRes.metadata?.timeZone ||
+      'Africa/Lagos';
+    const dateRangeApplied = resolveDateRangeApplied(range, propertyTimeZone);
+    const comparisonDateRange = resolveComparisonDateRangeApplied(range, propertyTimeZone);
+
+    // Determine whether GA4 has processed interaction_status values yet
+    let hasProcessedInteractionStatus = false;
+    if (statusPopCheckRes?.rows) {
+      for (const row of statusPopCheckRes.rows) {
+        const st = (row.dimensionValues?.[1]?.value || '').trim().toLowerCase();
+        if (st === 'completed' || st === 'failed' || st === 'started') {
+          hasProcessedInteractionStatus = true;
+          break;
+        }
+      }
+    }
+
+    const useStrictStatusFilter =
+      hasProcessedInteractionStatus &&
+      (!propertyMetadata.metadataAvailable ||
+        propertyMetadata.dimensions.interaction_status.registeredInGa4);
+
+    const statusFilterMode: AnalyticsFunnelReportData['statusFilterMode'] = useStrictStatusFilter
+      ? 'strict_completed_only'
+      : 'event_only_pre_registration';
+
+    const primarySteps = [
+      {
+        name: 'Digital Invitation Opened',
+        filterExpression: buildFunnelEventStepFilter('invitation_opened', false)
+      },
+      {
+        name: 'Invitation Entry Clicked',
+        withinDurationFromPriorStep: FUNNEL_STEP_CONTINUITY_WINDOW,
+        filterExpression: buildFunnelEventStepFilter('invitation_entry_click', false)
+      },
+      {
+        name: 'Wedding Challenge Completed',
+        withinDurationFromPriorStep: FUNNEL_STEP_CONTINUITY_WINDOW,
+        filterExpression: buildFunnelEventStepFilter(
+          'wedding_challenge_completed',
+          useStrictStatusFilter
+        )
+      },
+      {
+        name: 'Main Website Entered',
+        withinDurationFromPriorStep: FUNNEL_STEP_CONTINUITY_WINDOW,
+        filterExpression: buildMainWebsiteLandingStepFilter()
+      },
+      {
+        name: 'RSVP Form Opened',
+        withinDurationFromPriorStep: FUNNEL_STEP_CONTINUITY_WINDOW,
+        filterExpression: buildFunnelEventStepFilter('rsvp_form_opened', false)
+      },
+      {
+        name: 'RSVP Successfully Submitted',
+        withinDurationFromPriorStep: FUNNEL_STEP_CONTINUITY_WINDOW,
+        filterExpression: buildFunnelEventStepFilter('rsvp_submitted', useStrictStatusFilter)
+      }
+    ];
+
+    const inviteToWebsiteSteps = [
+      {
+        name: 'Digital Invitation Opened',
+        filterExpression: buildFunnelEventStepFilter('invitation_opened', false)
+      },
+      {
+        name: 'Invitation Entry Clicked',
+        withinDurationFromPriorStep: FUNNEL_STEP_CONTINUITY_WINDOW,
+        filterExpression: buildFunnelEventStepFilter('invitation_entry_click', false)
+      },
+      {
+        name: 'Main Website Entered',
+        withinDurationFromPriorStep: FUNNEL_STEP_CONTINUITY_WINDOW,
+        filterExpression: buildMainWebsiteLandingStepFilter()
+      },
+      {
+        name: 'RSVP Form Opened',
+        withinDurationFromPriorStep: FUNNEL_STEP_CONTINUITY_WINDOW,
+        filterExpression: buildFunnelEventStepFilter('rsvp_form_opened', false)
+      },
+      {
+        name: 'RSVP Successfully Submitted',
+        withinDurationFromPriorStep: FUNNEL_STEP_CONTINUITY_WINDOW,
+        filterExpression: buildFunnelEventStepFilter('rsvp_submitted', useStrictStatusFilter)
+      }
+    ];
+
+    const directWebsiteSteps = [
+      {
+        name: 'Main Website Entered',
+        filterExpression: buildMainWebsiteLandingStepFilter()
+      },
+      {
+        name: 'RSVP Form Opened',
+        withinDurationFromPriorStep: FUNNEL_STEP_CONTINUITY_WINDOW,
+        filterExpression: buildFunnelEventStepFilter('rsvp_form_opened', false)
+      },
+      {
+        name: 'RSVP Successfully Submitted',
+        withinDurationFromPriorStep: FUNNEL_STEP_CONTINUITY_WINDOW,
+        filterExpression: buildFunnelEventStepFilter('rsvp_submitted', useStrictStatusFilter)
+      }
+    ];
+
+    // 2. Execute ordered GA4 v1alpha Funnel Reports in parallel
+    const [primaryRes, inviteToWebsiteRes, directWebsiteRes, trendedRes] = await Promise.all([
+      runGa4FunnelEndpoint(
+        propertyId,
+        {
+          dateRanges: funnelDateRanges,
+          funnelVisualizationType: 'STANDARD_FUNNEL',
+          funnel: { isOpenFunnel: false, steps: primarySteps }
+        },
+        accessToken,
+        projectId
+      ),
+      runGa4FunnelEndpoint(
+        propertyId,
+        {
+          dateRanges: funnelDateRanges,
+          funnelVisualizationType: 'STANDARD_FUNNEL',
+          funnel: { isOpenFunnel: false, steps: inviteToWebsiteSteps }
+        },
+        accessToken,
+        projectId
+      ),
+      runGa4FunnelEndpoint(
+        propertyId,
+        {
+          dateRanges: funnelDateRanges,
+          funnelVisualizationType: 'STANDARD_FUNNEL',
+          funnel: { isOpenFunnel: false, steps: directWebsiteSteps }
+        },
+        accessToken,
+        projectId
+      ),
+      runGa4FunnelEndpoint(
+        propertyId,
+        {
+          dateRanges: [currentSpec],
+          funnelVisualizationType: 'TRENDED_FUNNEL',
+          funnel: { isOpenFunnel: false, steps: primarySteps }
+        },
+        accessToken,
+        projectId
+      )
+    ]);
+
+    const primaryExtracted = extractGa4FunnelStepCounts(
+      primaryRes.funnelTable,
+      PRIMARY_FUNNEL_STAGE_DEFS.length,
+      hasComparison
+    );
+    const inviteToWebsiteExtracted = extractGa4FunnelStepCounts(
+      inviteToWebsiteRes.funnelTable,
+      SKIP_CHALLENGE_STAGE_DEFS.length,
+      hasComparison
+    );
+    const directExtracted = extractGa4FunnelStepCounts(
+      directWebsiteRes.funnelTable,
+      DIRECT_WEBSITE_STAGE_DEFS.length,
+      hasComparison
+    );
+
+    // Stage-level session counts from v1beta runReport (explicitly NOT divided for conversion rates)
+    const eventSessionsMap = new Map<string, number>();
+    const eventCountsMap = new Map<string, number>();
+    for (const row of stageSessionsRes.rows || []) {
+      const evt = dimVal(row, 0, '');
+      if (!evt) continue;
+      eventSessionsMap.set(evt, (eventSessionsMap.get(evt) || 0) + numVal(row, 0));
+      eventCountsMap.set(evt, (eventCountsMap.get(evt) || 0) + numVal(row, 2));
+    }
+    const mainWebsiteTotalSessions = numVal(mainPageSessionsRes.rows?.[0], 0);
+    const challengeSkippedEventCount = eventCountsMap.get('wedding_challenge_skipped') ?? 0;
+
+    const primaryStageSessions: Array<number | null> = [
+      eventSessionsMap.get('invitation_opened') ?? 0,
+      eventSessionsMap.get('invitation_entry_click') ?? 0,
+      eventSessionsMap.get('wedding_challenge_completed') ?? 0,
+      mainWebsiteTotalSessions,
+      eventSessionsMap.get('rsvp_form_opened') ?? 0,
+      eventSessionsMap.get('rsvp_submitted') ?? 0
+    ];
+
+    const hasFunnelActivity =
+      primaryExtracted.current[0] > 0 ||
+      inviteToWebsiteExtracted.current[0] > 0 ||
+      directExtracted.current[0] > 0;
+
+    const realtimeHasActivity = Boolean(
+      realtimeSummary &&
+        (realtimeSummary.activeUsers30m > 0 ||
+          realtimeSummary.pageViews30m > 0 ||
+          realtimeSummary.events30m > 0)
+    );
+
+    const status = getAnalyticsConnectionStatus({
+      customDimensionsRegistered: propertyMetadata.metadataAvailable
+        ? propertyMetadata.dimensions.section_name.registeredInGa4 &&
+          propertyMetadata.dimensions.interaction_status.registeredInGa4 &&
+          propertyMetadata.dimensions.interaction_type.registeredInGa4
+        : null,
+      errorCode: 'none',
+      errorMessage: null
+    });
+
+    const limitations: string[] = [
+      'GA4 Data API v1alpha runFunnelReport is user-scoped (activeUsers) with a 30-minute step-to-step continuity window; stage session totals come from GA4 v1beta runReport for context and are never divided to calculate conversion rates.',
+      'Average elapsed time between funnel stages is not exported by the GA4 Data API REST endpoints (requires GA4 Web UI Funnel Exploration or BigQuery raw event export) and is therefore displayed as unavailable rather than estimated.'
+    ];
+    if (!useStrictStatusFilter) {
+      limitations.push(
+        'GA4 custom dimension interaction_status is registered but not retroactive; until post-registration events finish GA4 standard processing (4–24 hours), Step 3 & Step 6 match event names and will automatically tighten to interaction_status = completed once processed.'
+      );
+    }
+
+    const attributionMethodology =
+      'Uses Google Analytics 4 native closed-funnel engine (v1alpha:runFunnelReport) with ordered user progression and a 30-minute step-to-step continuity window (withinDurationFromPriorStep: 1800s) so separate sessions are not stitched together. Direct website visits and challenge-skipped journeys are isolated into separate funnels rather than counted as failed challenges.';
+
+    // Guard: if standard funnel tables have 0 rows while Realtime confirms active visits, report processing_delay
+    if (!hasFunnelActivity && realtimeHasActivity && realtimeSummary) {
+      const processingFunnel: AnalyticsFunnelReportData = {
+        available: true,
+        dataState: 'processing_delay',
+        dataStateMessage: `GA4 Realtime shows ${realtimeSummary.activeUsers30m.toLocaleString()} active users in the last 30 minutes, while GA4 Funnel Exploration tables for ${dateRangeApplied.resolvedStartDate} – ${dateRangeApplied.resolvedEndDate} (${propertyTimeZone}) are still aggregating. Visitors currently active are not classified as abandoned.`,
+        propertyTimeZone,
+        dateRangeApplied,
+        comparisonDateRange,
+        range,
+        fetchedAt: new Date().toISOString(),
+        cached: false,
+        status,
+        processingGuardActive: true,
+        processingGuardMessage:
+          'Active guest sessions are still within GA4 standard report processing lag (4–8h intraday). No in-progress visitors are marked as abandoned.',
+        statusFilterMode,
+        attributionMethodology,
+        limitations,
+        primaryFunnel: buildEmptyFunnelStages(PRIMARY_FUNNEL_STAGE_DEFS),
+        paths: [],
+        dropOff: buildEmptyDropOffSummary(),
+        dailyTrends: [],
+        weeklyTrends: [],
+        comparison: null,
+        challengeSkippedEventCount
+      };
+      funnelCache.set(range, {
+        value: processingFunnel,
+        expiresAtMs: Date.now() + REPORT_CACHE_TTL_MS
+      });
+      return processingFunnel;
+    }
+
+    // Build Path 1: Full 6-stage Journey (Invitation -> Entry -> Challenge -> Main Website -> RSVP)
+    const primaryFunnel = buildFunnelStageMetrics(
+      PRIMARY_FUNNEL_STAGE_DEFS,
+      primaryExtracted.current,
+      {
+        stageSessions: primaryStageSessions,
+        previousUsers: primaryExtracted.previous
+      }
+    );
+
+    // Build Path 2: Invitation -> Skip Challenge -> Main Website -> RSVP
+    // Isolate guests who reached Main Website from Invitation without completing the Challenge
+    const skipWebsiteCurrent = Math.max(
+      0,
+      inviteToWebsiteExtracted.current[2] - primaryExtracted.current[3]
+    );
+    const skipRsvpOpenCurrent = Math.min(
+      skipWebsiteCurrent,
+      Math.max(0, inviteToWebsiteExtracted.current[3] - primaryExtracted.current[4])
+    );
+    const skipRsvpSubCurrent = Math.min(
+      skipRsvpOpenCurrent,
+      Math.max(0, inviteToWebsiteExtracted.current[4] - primaryExtracted.current[5])
+    );
+
+    const skipCurrentCounts = [
+      skipWebsiteCurrent,
+      skipWebsiteCurrent,
+      skipWebsiteCurrent,
+      skipRsvpOpenCurrent,
+      skipRsvpSubCurrent
+    ];
+
+    let skipPrevCounts: number[] | null = null;
+    if (inviteToWebsiteExtracted.previous && primaryExtracted.previous) {
+      const prevSkipWeb = Math.max(
+        0,
+        inviteToWebsiteExtracted.previous[2] - primaryExtracted.previous[3]
+      );
+      const prevSkipRsvpOpen = Math.min(
+        prevSkipWeb,
+        Math.max(0, inviteToWebsiteExtracted.previous[3] - primaryExtracted.previous[4])
+      );
+      const prevSkipRsvpSub = Math.min(
+        prevSkipRsvpOpen,
+        Math.max(0, inviteToWebsiteExtracted.previous[4] - primaryExtracted.previous[5])
+      );
+      skipPrevCounts = [
+        prevSkipWeb,
+        prevSkipWeb,
+        prevSkipWeb,
+        prevSkipRsvpOpen,
+        prevSkipRsvpSub
+      ];
+    }
+
+    const skipStages = buildFunnelStageMetrics(SKIP_CHALLENGE_STAGE_DEFS, skipCurrentCounts, {
+      previousUsers: skipPrevCounts
+    });
+
+    // Build Path 3: Direct Main Website Visit -> RSVP
+    // Isolate direct Main Website visitors who did not arrive from the Digital Invitation funnel
+    const directWebsiteCurrent = Math.max(
+      0,
+      directExtracted.current[0] - inviteToWebsiteExtracted.current[2]
+    );
+    const directRsvpOpenCurrent = Math.min(
+      directWebsiteCurrent,
+      Math.max(0, directExtracted.current[1] - inviteToWebsiteExtracted.current[3])
+    );
+    const directRsvpSubCurrent = Math.min(
+      directRsvpOpenCurrent,
+      Math.max(0, directExtracted.current[2] - inviteToWebsiteExtracted.current[4])
+    );
+
+    const directCurrentCounts = [
+      directWebsiteCurrent,
+      directRsvpOpenCurrent,
+      directRsvpSubCurrent
+    ];
+
+    let directPrevCounts: number[] | null = null;
+    if (directExtracted.previous && inviteToWebsiteExtracted.previous) {
+      const prevDirectWeb = Math.max(
+        0,
+        directExtracted.previous[0] - inviteToWebsiteExtracted.previous[2]
+      );
+      const prevDirectRsvpOpen = Math.min(
+        prevDirectWeb,
+        Math.max(0, directExtracted.previous[1] - inviteToWebsiteExtracted.previous[3])
+      );
+      const prevDirectRsvpSub = Math.min(
+        prevDirectRsvpOpen,
+        Math.max(0, directExtracted.previous[2] - inviteToWebsiteExtracted.previous[4])
+      );
+      directPrevCounts = [prevDirectWeb, prevDirectRsvpOpen, prevDirectRsvpSub];
+    }
+
+    const directStages = buildFunnelStageMetrics(DIRECT_WEBSITE_STAGE_DEFS, directCurrentCounts, {
+      stageSessions: [
+        mainWebsiteTotalSessions,
+        eventSessionsMap.get('rsvp_form_opened') ?? 0,
+        eventSessionsMap.get('rsvp_submitted') ?? 0
+      ],
+      previousUsers: directPrevCounts
+    });
+
+    const paths: FunnelPathSummary[] = [
+      {
+        pathId: 'full_journey',
+        title: 'Invitation → Challenge → Main Website → RSVP',
+        subtitle: 'Complete 6-stage invitation & wedding challenge journey',
+        entryUsers: primaryExtracted.current[0],
+        websiteUsers: primaryExtracted.current[3],
+        rsvpOpenedUsers: primaryExtracted.current[4],
+        rsvpSubmittedUsers: primaryExtracted.current[5],
+        overallConversionPct: computePercent(
+          primaryExtracted.current[5],
+          primaryExtracted.current[0]
+        ),
+        stages: primaryFunnel,
+        note: null
+      },
+      {
+        pathId: 'skip_challenge',
+        title: 'Invitation → Skip Challenge → Main Website → RSVP',
+        subtitle: 'Guests who opened the invitation and entered the website without taking/completing the challenge',
+        entryUsers: skipWebsiteCurrent,
+        websiteUsers: skipWebsiteCurrent,
+        rsvpOpenedUsers: skipRsvpOpenCurrent,
+        rsvpSubmittedUsers: skipRsvpSubCurrent,
+        overallConversionPct: computePercent(skipRsvpSubCurrent, skipWebsiteCurrent),
+        stages: skipStages,
+        note:
+          challengeSkippedEventCount > 0
+            ? `${challengeSkippedEventCount.toLocaleString()} explicit Skip Challenge button click(s) recorded. Skipped challenges are tracked separately and never counted as challenge failures.`
+            : 'Isolated from guests who progressed from Invitation → Main Website without challenge completion; never counted as challenge failures.'
+      },
+      {
+        pathId: 'direct_website',
+        title: 'Direct Main Website Visit → RSVP',
+        subtitle: 'Guests landing directly on the wedding website without opening the digital invitation first',
+        entryUsers: directWebsiteCurrent,
+        websiteUsers: directWebsiteCurrent,
+        rsvpOpenedUsers: directRsvpOpenCurrent,
+        rsvpSubmittedUsers: directRsvpSubCurrent,
+        overallConversionPct: computePercent(directRsvpSubCurrent, directWebsiteCurrent),
+        stages: directStages,
+        note: `Direct Main Website visitors (${directWebsiteCurrent.toLocaleString()}) are separated from invitation-led visitors (${inviteToWebsiteExtracted.current[2].toLocaleString()}).`
+      }
+    ];
+
+    const processingGuardActive = Boolean(
+      range === 'today' || (realtimeSummary && realtimeSummary.activeUsers30m > 0)
+    );
+    const processingGuardMessage = processingGuardActive
+      ? range === 'today'
+        ? `Today's intraday window (${propertyTimeZone}) is still active and GA4 standard funnel tables lag Realtime by several hours. Guests currently browsing or recently submitting events may still be in progress rather than abandoned.`
+        : `${realtimeSummary?.activeUsers30m.toLocaleString() ?? 0} visitor(s) were active in the last 30 minutes (GA4 Realtime). Events still being processed by Google Analytics are not classified as confirmed abandonments.`
+      : null;
+
+    // Overall Invitation-to-RSVP across BOTH invitation paths (full + skip) without double counting
+    const totalInviteRsvps = Math.max(
+      primaryExtracted.current[5],
+      inviteToWebsiteExtracted.current[4]
+    );
+    const totalInviteEntrants = Math.max(
+      primaryExtracted.current[0],
+      inviteToWebsiteExtracted.current[0]
+    );
+
+    const dropOff = computeDropOffSummary(primaryFunnel, {
+      directWebsiteUsers: directExtracted.current[0],
+      directWebsiteRsvpSubmittedUsers: directExtracted.current[2],
+      inProgressJourneys: realtimeSummary?.activeUsers30m ?? null,
+      avgTotalJourneySeconds: null,
+      suppressAbandonmentClassification: false
+    });
+    // Ensure overall Invitation-to-RSVP reflects all invitation entrants who reached RSVP via either challenge or skip path
+    dropOff.overallInvitationToRsvpPct = computePercent(totalInviteRsvps, totalInviteEntrants);
+    dropOff.successfulJourneys = totalInviteRsvps;
+
+    const dailyTrends = parseGa4TrendedFunnelRows(trendedRes.funnelVisualization);
+    const weeklyTrends = aggregateWeeklyFunnelTrends(dailyTrends);
+
+    const prevInviteEntrants = primaryExtracted.previous
+      ? Math.max(primaryExtracted.previous[0], inviteToWebsiteExtracted.previous?.[0] ?? 0)
+      : 0;
+    const prevInviteRsvps = primaryExtracted.previous
+      ? Math.max(primaryExtracted.previous[5], inviteToWebsiteExtracted.previous?.[4] ?? 0)
+      : 0;
+
+    const comparison =
+      hasComparison && comparisonDateRange
+        ? buildPeriodComparison({
+            enabled: true,
+            currentRangeLabel: `${dateRangeApplied.resolvedStartDate} → ${dateRangeApplied.resolvedEndDate}`,
+            previousRangeLabel: `${comparisonDateRange.resolvedStartDate} → ${comparisonDateRange.resolvedEndDate}`,
+            currentEntrants: totalInviteEntrants,
+            previousEntrants: prevInviteEntrants,
+            currentWebsiteEntrants: directExtracted.current[0],
+            previousWebsiteEntrants: directExtracted.previous?.[0] ?? 0,
+            currentRsvps: directExtracted.current[2],
+            previousRsvps: directExtracted.previous?.[2] ?? 0
+          })
+        : null;
+
+    // Refine comparison conversion rate to track Invitation → RSVP when invitation entrants exist
+    if (comparison && (totalInviteEntrants > 0 || prevInviteEntrants > 0)) {
+      const curInvConv = computePercent(totalInviteRsvps, totalInviteEntrants);
+      const prevInvConv = computePercent(prevInviteRsvps, prevInviteEntrants);
+      comparison.currentConversionPct = curInvConv;
+      comparison.previousConversionPct = prevInvConv;
+      comparison.conversionDeltaPts =
+        curInvConv !== null && prevInvConv !== null
+          ? Math.round((curInvConv - prevInvConv) * 10) / 10
+          : null;
+    }
+
+    const dataState = hasFunnelActivity ? 'ready' : 'no_data';
+    const dataStateMessage =
+      dataState === 'no_data'
+        ? `No processed guest journey funnel entries found for ${dateRangeApplied.resolvedStartDate} – ${dateRangeApplied.resolvedEndDate} (${propertyTimeZone}). Try expanding to Last 30 Days or All Time.`
+        : null;
+
+    const report: AnalyticsFunnelReportData = {
+      available: true,
+      dataState,
+      dataStateMessage,
+      propertyTimeZone,
+      dateRangeApplied,
+      comparisonDateRange,
+      range,
+      fetchedAt: new Date().toISOString(),
+      cached: false,
+      status,
+      processingGuardActive,
+      processingGuardMessage,
+      statusFilterMode,
+      attributionMethodology,
+      limitations,
+      primaryFunnel,
+      paths,
+      dropOff,
+      dailyTrends,
+      weeklyTrends,
+      comparison,
+      challengeSkippedEventCount
+    };
+
+    funnelCache.set(range, {
+      value: report,
+      expiresAtMs: Date.now() + REPORT_CACHE_TTL_MS
+    });
+    return report;
+  } catch (err) {
+    const gaErr = err instanceof Ga4ApiError ? err : null;
+    const errorCode = mapGa4ErrorToPublicCode(gaErr);
+    const status = getAnalyticsConnectionStatus({
+      errorCode,
+      errorMessage:
+        err instanceof Error ? err.message : 'Unable to query Google Analytics Funnel API.',
+      activationUrl: gaErr?.activationUrl ?? null
+    });
+    return buildUnavailableFunnelReport(range, status);
   }
 }

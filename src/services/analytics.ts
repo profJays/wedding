@@ -3,6 +3,7 @@ import type {
   AnalyticsSectionKey,
   AppView,
   FrontendAnalyticsDiagnostics,
+  FrontendEventPayloadAuditEntry,
   PublicAnalyticsConfig
 } from '../types';
 
@@ -27,6 +28,187 @@ declare global {
 const DEFAULT_MEASUREMENT_ID = 'G-0TPFK9B9Y5';
 const MEASUREMENT_ID_PATTERN = /^G-[A-Z0-9]{6,20}$/i;
 const ADMIN_DEBUG_STORAGE_KEY = 'mjay2026_ga4_admin_debug_mode';
+const EVENT_PAYLOAD_AUDIT_STORAGE_KEY = 'mjay2026_ga4_payload_audit_v1';
+
+const VALID_SECTION_KEYS = new Set<AnalyticsSectionKey>([
+  'welcome',
+  'our_story',
+  'schedule',
+  'wedding_challenge',
+  'wedding_photo_puzzle',
+  'gifting',
+  'qa',
+  'rsvp',
+  'gallery'
+]);
+
+interface RequiredEventSpec {
+  eventName: string;
+  category: 'Section Tracking' | 'Wedding Experience';
+  expectedSectionName: AnalyticsSectionKey | 'any_valid_section';
+  expectedInteractionType: string;
+  allowedStatuses: Array<'started' | 'completed' | 'failed'>;
+  requiresPagePath?: boolean;
+  requiresDuration?: boolean;
+}
+
+const REQUIRED_ANALYTICS_EVENTS: RequiredEventSpec[] = [
+  {
+    eventName: 'section_view',
+    category: 'Section Tracking',
+    expectedSectionName: 'any_valid_section',
+    expectedInteractionType: 'view',
+    allowedStatuses: ['completed'],
+    requiresPagePath: true
+  },
+  {
+    eventName: 'section_engagement',
+    category: 'Section Tracking',
+    expectedSectionName: 'any_valid_section',
+    expectedInteractionType: 'engagement',
+    allowedStatuses: ['completed'],
+    requiresPagePath: true,
+    requiresDuration: true
+  },
+  {
+    eventName: 'invitation_opened',
+    category: 'Wedding Experience',
+    expectedSectionName: 'welcome',
+    expectedInteractionType: 'open',
+    allowedStatuses: ['completed']
+  },
+  {
+    eventName: 'invitation_entry_click',
+    category: 'Wedding Experience',
+    expectedSectionName: 'welcome',
+    expectedInteractionType: 'click',
+    allowedStatuses: ['completed']
+  },
+  {
+    eventName: 'wedding_challenge_started',
+    category: 'Wedding Experience',
+    expectedSectionName: 'wedding_challenge',
+    expectedInteractionType: 'start',
+    allowedStatuses: ['started']
+  },
+  {
+    eventName: 'wedding_challenge_completed',
+    category: 'Wedding Experience',
+    expectedSectionName: 'wedding_challenge',
+    expectedInteractionType: 'complete',
+    allowedStatuses: ['completed', 'failed']
+  },
+  {
+    eventName: 'wedding_challenge_skipped',
+    category: 'Wedding Experience',
+    expectedSectionName: 'wedding_challenge',
+    expectedInteractionType: 'skip',
+    allowedStatuses: ['completed']
+  },
+  {
+    eventName: 'puzzle_started',
+    category: 'Wedding Experience',
+    expectedSectionName: 'wedding_photo_puzzle',
+    expectedInteractionType: 'start',
+    allowedStatuses: ['started']
+  },
+  {
+    eventName: 'puzzle_move',
+    category: 'Wedding Experience',
+    expectedSectionName: 'wedding_photo_puzzle',
+    expectedInteractionType: 'move',
+    allowedStatuses: ['completed']
+  },
+  {
+    eventName: 'puzzle_completed',
+    category: 'Wedding Experience',
+    expectedSectionName: 'wedding_photo_puzzle',
+    expectedInteractionType: 'complete',
+    allowedStatuses: ['completed']
+  },
+  {
+    eventName: 'puzzle_reward_song_selected',
+    category: 'Wedding Experience',
+    expectedSectionName: 'wedding_photo_puzzle',
+    expectedInteractionType: 'select',
+    allowedStatuses: ['completed', 'failed']
+  },
+  {
+    eventName: 'song_suggestion_submitted',
+    category: 'Wedding Experience',
+    expectedSectionName: 'wedding_photo_puzzle',
+    expectedInteractionType: 'submit',
+    allowedStatuses: ['completed', 'failed']
+  },
+  {
+    eventName: 'gifting_viewed',
+    category: 'Wedding Experience',
+    expectedSectionName: 'gifting',
+    expectedInteractionType: 'view',
+    allowedStatuses: ['completed'],
+    requiresPagePath: true
+  },
+  {
+    eventName: 'gifting_account_copied',
+    category: 'Wedding Experience',
+    expectedSectionName: 'gifting',
+    expectedInteractionType: 'copy',
+    allowedStatuses: ['completed', 'failed']
+  },
+  {
+    eventName: 'rsvp_form_opened',
+    category: 'Wedding Experience',
+    expectedSectionName: 'rsvp',
+    expectedInteractionType: 'open',
+    allowedStatuses: ['started']
+  },
+  {
+    eventName: 'rsvp_submitted',
+    category: 'Wedding Experience',
+    expectedSectionName: 'rsvp',
+    expectedInteractionType: 'submit',
+    allowedStatuses: ['completed', 'failed']
+  },
+  {
+    eventName: 'gallery_viewed',
+    category: 'Wedding Experience',
+    expectedSectionName: 'gallery',
+    expectedInteractionType: 'view',
+    allowedStatuses: ['completed'],
+    requiresPagePath: true
+  },
+  {
+    eventName: 'guest_upload_initiated',
+    category: 'Wedding Experience',
+    expectedSectionName: 'gallery',
+    expectedInteractionType: 'upload_start',
+    allowedStatuses: ['started']
+  },
+  {
+    eventName: 'guest_upload_completed',
+    category: 'Wedding Experience',
+    expectedSectionName: 'gallery',
+    expectedInteractionType: 'upload_complete',
+    allowedStatuses: ['completed', 'failed']
+  }
+];
+
+const REQUIRED_EVENT_SPEC_MAP = new Map<string, RequiredEventSpec>(
+  REQUIRED_ANALYTICS_EVENTS.map((spec) => [spec.eventName, spec])
+);
+
+interface StoredEventAuditState {
+  firedCount: number;
+  dispatchedCount: number;
+  suppressedCount: number;
+  lastFiredAt: string | null;
+  dispatchedToGa4: boolean;
+  hasSectionName: boolean;
+  hasInteractionType: boolean;
+  hasInteractionStatus: boolean;
+  latestParams: Record<string, string | number | boolean> | null;
+  issues: string[];
+}
 
 const SAFE_PARAM_KEYS = new Set([
   'page_path',
@@ -77,8 +259,171 @@ let lastPageViewPath: string | null = null;
 let lastPageViewAt: string | null = null;
 let dispatchedEventCount = 0;
 let lastDispatchedEvent: { name: string; at: string; debugMode: boolean } | null = null;
+let currentPublicPagePath = '/';
+let eventAuditHydrated = false;
+const eventAuditMap = new Map<string, StoredEventAuditState>();
 const trackingErrors: string[] = [];
 const diagnosticListeners = new Set<(state: FrontendAnalyticsDiagnostics) => void>();
+
+function hydrateEventAuditFromSession(): void {
+  if (eventAuditHydrated || typeof window === 'undefined') return;
+  eventAuditHydrated = true;
+  try {
+    const raw = window.sessionStorage?.getItem(EVENT_PAYLOAD_AUDIT_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<string, StoredEventAuditState>;
+    if (!parsed || typeof parsed !== 'object') return;
+    for (const [eventName, state] of Object.entries(parsed)) {
+      if (!REQUIRED_EVENT_SPEC_MAP.has(eventName) || !state || typeof state !== 'object') continue;
+      eventAuditMap.set(eventName, {
+        firedCount: Number(state.firedCount) || 0,
+        dispatchedCount: Number(state.dispatchedCount) || 0,
+        suppressedCount: Number(state.suppressedCount) || 0,
+        lastFiredAt: typeof state.lastFiredAt === 'string' ? state.lastFiredAt : null,
+        dispatchedToGa4: Boolean(state.dispatchedToGa4),
+        hasSectionName: Boolean(state.hasSectionName),
+        hasInteractionType: Boolean(state.hasInteractionType),
+        hasInteractionStatus: Boolean(state.hasInteractionStatus),
+        latestParams:
+          state.latestParams && typeof state.latestParams === 'object' ? state.latestParams : null,
+        issues: Array.isArray(state.issues) ? state.issues.filter((i) => typeof i === 'string') : []
+      });
+    }
+  } catch {
+    // Ignore storage read errors
+  }
+}
+
+function persistEventAuditToSession(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const serialized: Record<string, StoredEventAuditState> = {};
+    for (const [k, v] of eventAuditMap.entries()) {
+      serialized[k] = v;
+    }
+    window.sessionStorage?.setItem(EVENT_PAYLOAD_AUDIT_STORAGE_KEY, JSON.stringify(serialized));
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+function recordEventPayloadAudit(
+  eventName: string,
+  sanitizedParams: Record<string, string | number | boolean>,
+  dispatched: boolean
+): void {
+  const spec = REQUIRED_EVENT_SPEC_MAP.get(eventName);
+  if (!spec) return;
+  hydrateEventAuditFromSession();
+
+  const snapshot: Record<string, string | number | boolean> = {};
+  for (const [key, value] of Object.entries(sanitizedParams)) {
+    if (key === 'send_to') continue;
+    snapshot[key] = value;
+  }
+
+  const sectionVal = typeof snapshot.section_name === 'string' ? snapshot.section_name : '';
+  const typeVal = typeof snapshot.interaction_type === 'string' ? snapshot.interaction_type : '';
+  const statusVal =
+    typeof snapshot.interaction_status === 'string' ? snapshot.interaction_status : '';
+
+  const issues: string[] = [];
+  if (!sectionVal) {
+    issues.push('Missing section_name');
+  } else if (!VALID_SECTION_KEYS.has(sectionVal as AnalyticsSectionKey)) {
+    issues.push(`Unrecognized section_name "${sectionVal}"`);
+  } else if (
+    spec.expectedSectionName !== 'any_valid_section' &&
+    sectionVal !== spec.expectedSectionName
+  ) {
+    issues.push(
+      `Expected section_name "${spec.expectedSectionName}", got "${sectionVal}"`
+    );
+  }
+
+  if (!typeVal) {
+    issues.push('Missing interaction_type');
+  } else if (typeVal !== spec.expectedInteractionType) {
+    issues.push(
+      `Expected interaction_type "${spec.expectedInteractionType}", got "${typeVal}"`
+    );
+  }
+
+  if (!statusVal) {
+    issues.push('Missing interaction_status');
+  } else if (!spec.allowedStatuses.includes(statusVal as 'started' | 'completed' | 'failed')) {
+    issues.push(
+      `Unexpected interaction_status "${statusVal}" (expected ${spec.allowedStatuses.join(' | ')})`
+    );
+  }
+
+  if (spec.requiresPagePath && typeof snapshot.page_path !== 'string') {
+    issues.push('Missing page_path route context');
+  }
+
+  if (spec.requiresDuration) {
+    const sec = snapshot.engagement_seconds;
+    const val = snapshot.value;
+    if (typeof sec !== 'number' || sec < 1 || typeof val !== 'number' || val < 1) {
+      issues.push('Missing or non-positive engagement duration');
+    }
+  }
+
+  const prev = eventAuditMap.get(eventName);
+  eventAuditMap.set(eventName, {
+    firedCount: (prev?.firedCount ?? 0) + 1,
+    dispatchedCount: (prev?.dispatchedCount ?? 0) + (dispatched ? 1 : 0),
+    suppressedCount: (prev?.suppressedCount ?? 0) + (dispatched ? 0 : 1),
+    lastFiredAt: new Date().toISOString(),
+    dispatchedToGa4: dispatched || Boolean(prev?.dispatchedToGa4),
+    hasSectionName: Boolean(sectionVal),
+    hasInteractionType: Boolean(typeVal),
+    hasInteractionStatus: Boolean(statusVal),
+    latestParams: snapshot,
+    issues
+  });
+  persistEventAuditToSession();
+}
+
+function buildEventPayloadAuditList(): FrontendEventPayloadAuditEntry[] {
+  hydrateEventAuditFromSession();
+  return REQUIRED_ANALYTICS_EVENTS.map((spec) => {
+    const state = eventAuditMap.get(spec.eventName);
+    return {
+      eventName: spec.eventName,
+      category: spec.category,
+      expectedSectionName:
+        spec.expectedSectionName === 'any_valid_section'
+          ? 'any of 9 section keys'
+          : spec.expectedSectionName,
+      expectedInteractionType: spec.expectedInteractionType,
+      allowedStatuses: spec.allowedStatuses,
+      firedCount: state?.firedCount ?? 0,
+      dispatchedCount: state?.dispatchedCount ?? 0,
+      suppressedCount: state?.suppressedCount ?? 0,
+      lastFiredAt: state?.lastFiredAt ?? null,
+      dispatchedToGa4: state?.dispatchedToGa4 ?? false,
+      hasSectionName: state?.hasSectionName ?? false,
+      hasInteractionType: state?.hasInteractionType ?? false,
+      hasInteractionStatus: state?.hasInteractionStatus ?? false,
+      latestParams: state?.latestParams ?? null,
+      issues: state?.issues ?? []
+    };
+  });
+}
+
+export function clearEventPayloadAudit(): void {
+  eventAuditMap.clear();
+  eventAuditHydrated = true;
+  if (typeof window !== 'undefined') {
+    try {
+      window.sessionStorage?.removeItem(EVENT_PAYLOAD_AUDIT_STORAGE_KEY);
+    } catch {
+      // Ignore storage error
+    }
+  }
+  notifyDiagnosticListeners();
+}
 
 function recordTrackingError(message: string): void {
   const trimmed = message.trim();
@@ -478,6 +823,7 @@ export function getFrontendAnalyticsDiagnostics(): FrontendAnalyticsDiagnostics 
     debugModeEnabled: isAdminDebugModeEnabled(),
     dispatchedEventCount,
     lastDispatchedEvent,
+    eventPayloadAudit: buildEventPayloadAuditList(),
     errors: allErrors
   };
 }
@@ -514,13 +860,22 @@ export function trackEvent(
   eventName: string,
   params?: Record<string, string | number | boolean | undefined>
 ): void {
-  if (isTrackingSuppressed()) return;
-  if (!initializedMeasurementId || typeof window.gtag !== 'function') return;
+  const sanitizedWithoutSendTo = sanitizeEventParams(params);
+  if (isTrackingSuppressed()) {
+    recordEventPayloadAudit(eventName, sanitizedWithoutSendTo, false);
+    notifyDiagnosticListeners();
+    return;
+  }
+  if (!initializedMeasurementId || typeof window.gtag !== 'function') {
+    recordEventPayloadAudit(eventName, sanitizedWithoutSendTo, false);
+    notifyDiagnosticListeners();
+    return;
+  }
 
-  const sanitized = sanitizeEventParams({
-    ...params,
+  const sanitized: Record<string, string | number | boolean> = {
+    ...sanitizedWithoutSendTo,
     send_to: initializedMeasurementId
-  });
+  };
 
   window.gtag('event', eventName, sanitized);
   dispatchedEventCount += 1;
@@ -529,6 +884,7 @@ export function trackEvent(
     at: new Date().toISOString(),
     debugMode: Boolean(sanitized.debug_mode)
   };
+  recordEventPayloadAudit(eventName, sanitizedWithoutSendTo, true);
   notifyDiagnosticListeners();
 }
 
@@ -573,14 +929,17 @@ export function trackVirtualPageView(view: AppView): void {
     notifyDiagnosticListeners();
     return;
   }
+  const meta = VIEW_ROUTE_MAP[view];
+  if (!meta) return;
+
+  // Record active public route path for section & interaction context even if admin-suppressed
+  currentPublicPagePath = meta.path;
+
   if (isTrackingSuppressed()) {
     notifyDiagnosticListeners();
     return;
   }
   if (!initializedMeasurementId || typeof window.gtag !== 'function') return;
-
-  const meta = VIEW_ROUTE_MAP[view];
-  if (!meta) return;
 
   const debugInternal = shouldMarkDebugInternal();
   const dedupeKey = `${view}:${meta.path}:${debugInternal ? 'debug' : 'public'}`;
@@ -740,40 +1099,64 @@ export async function sendAdminDiagnosticTestEvent(
 // ---------------------------------------------------------------------------
 // Section View & Active Engagement Helpers
 // ---------------------------------------------------------------------------
-export function trackSectionView(sectionName: AnalyticsSectionKey): void {
+function resolveSectionPagePath(
+  sectionName: AnalyticsSectionKey,
+  pagePathOverride?: string
+): string {
+  if (pagePathOverride && pagePathOverride.startsWith('/')) {
+    return pagePathOverride;
+  }
+  if (sectionName === 'wedding_challenge') {
+    return currentPublicPagePath.startsWith('/challenge') ? currentPublicPagePath : '/challenge';
+  }
+  return '/';
+}
+
+export function trackSectionView(
+  sectionName: AnalyticsSectionKey,
+  pagePathOverride?: string
+): void {
+  const pagePath = resolveSectionPagePath(sectionName, pagePathOverride);
+
   trackEvent('section_view', {
     section_name: sectionName,
     interaction_type: 'view',
-    interaction_status: 'completed'
+    interaction_status: 'completed',
+    page_path: pagePath
   });
 
   if (sectionName === 'gifting') {
     trackEvent('gifting_viewed', {
       section_name: 'gifting',
       interaction_type: 'view',
-      interaction_status: 'completed'
+      interaction_status: 'completed',
+      page_path: pagePath
     });
   } else if (sectionName === 'gallery') {
     trackEvent('gallery_viewed', {
       section_name: 'gallery',
       interaction_type: 'view',
-      interaction_status: 'completed'
+      interaction_status: 'completed',
+      page_path: pagePath
     });
   }
 }
 
 export function trackSectionEngagement(
   sectionName: AnalyticsSectionKey,
-  activeDurationMs: number
+  activeDurationMs: number,
+  pagePathOverride?: string
 ): void {
   const seconds = Math.round(activeDurationMs / 1000);
   if (seconds < 1) return;
   // Cap single flush at 30 minutes to avoid skewed background outliers
   const boundedSeconds = Math.min(seconds, 1800);
+  const pagePath = resolveSectionPagePath(sectionName, pagePathOverride);
   trackEvent('section_engagement', {
     section_name: sectionName,
     interaction_type: 'engagement',
     interaction_status: 'completed',
+    page_path: pagePath,
     engagement_seconds: boundedSeconds,
     engagement_time_msec: boundedSeconds * 1000,
     value: boundedSeconds
@@ -787,7 +1170,8 @@ export function trackInvitationOpened(): void {
   trackEvent('invitation_opened', {
     section_name: 'welcome',
     interaction_type: 'open',
-    interaction_status: 'completed'
+    interaction_status: 'completed',
+    page_path: '/invitation'
   });
 }
 
@@ -796,6 +1180,7 @@ export function trackInvitationEntryClick(destination: 'challenge' | 'website'):
     section_name: 'welcome',
     interaction_type: 'click',
     interaction_status: 'completed',
+    page_path: '/invitation',
     destination
   });
 }
@@ -812,7 +1197,17 @@ export function trackChallengeCompleted(passed: boolean): void {
   trackEvent('wedding_challenge_completed', {
     section_name: 'wedding_challenge',
     interaction_type: 'complete',
-    interaction_status: passed ? 'completed' : 'failed'
+    interaction_status: passed ? 'completed' : 'failed',
+    page_path: '/challenge/quiz'
+  });
+}
+
+export function trackChallengeSkipped(): void {
+  trackEvent('wedding_challenge_skipped', {
+    section_name: 'wedding_challenge',
+    interaction_type: 'skip',
+    interaction_status: 'completed',
+    page_path: '/challenge'
   });
 }
 

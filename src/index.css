@@ -225,6 +225,54 @@
   }
 }
 
+@keyframes music-halo-pulse {
+  0%, 100% {
+    transform: scale(0.98);
+    opacity: 0.45;
+  }
+  50% {
+    transform: scale(1.1);
+    opacity: 0.85;
+  }
+}
+
+@keyframes music-ripple-wave {
+  0% {
+    transform: scale(0.95);
+    opacity: 0.48;
+  }
+  75%, 100% {
+    transform: scale(1.36);
+    opacity: 0;
+  }
+}
+
+@keyframes music-eq-bar-1 {
+  0%, 100% { transform: scaleY(0.38); }
+  50% { transform: scaleY(0.95); }
+}
+
+@keyframes music-eq-bar-2 {
+  0%, 100% { transform: scaleY(0.88); }
+  45% { transform: scaleY(0.32); }
+}
+
+@keyframes music-eq-bar-3 {
+  0%, 100% { transform: scaleY(0.48); }
+  55% { transform: scaleY(1); }
+}
+
+@keyframes music-intro-attention {
+  0%, 100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(197, 160, 74, 0.35);
+  }
+  50% {
+    transform: scale(1.07);
+    box-shadow: 0 0 0 6px rgba(197, 160, 74, 0.2);
+  }
+}
+
 .animate-float {
   animation: gentle-float 4s ease-in-out infinite;
 }
@@ -261,12 +309,45 @@
   animation: invitation-emerge 0.9s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
+.animate-music-halo {
+  animation: music-halo-pulse 2.6s ease-in-out infinite;
+}
+
+.animate-music-ripple {
+  animation: music-ripple-wave 2.8s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+}
+
+.animate-music-eq-1 {
+  transform-origin: bottom center;
+  animation: music-eq-bar-1 0.95s ease-in-out infinite;
+}
+
+.animate-music-eq-2 {
+  transform-origin: bottom center;
+  animation: music-eq-bar-2 0.8s ease-in-out infinite;
+}
+
+.animate-music-eq-3 {
+  transform-origin: bottom center;
+  animation: music-eq-bar-3 1.05s ease-in-out infinite;
+}
+
+.animate-music-intro {
+  animation: music-intro-attention 1.45s ease-in-out 2;
+}
+
 /* Reduced Motion Accessibility Fallback */
 @media (prefers-reduced-motion: reduce) {
   .animate-float,
   .animate-seal-pulse,
   .animate-gold-particle,
-  .animate-runaway {
+  .animate-runaway,
+  .animate-music-halo,
+  .animate-music-ripple,
+  .animate-music-eq-1,
+  .animate-music-eq-2,
+  .animate-music-eq-3,
+  .animate-music-intro {
     animation: none !important;
   }
 

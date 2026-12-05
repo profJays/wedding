@@ -38,6 +38,7 @@ import {
   getAnalyticsConnectionStatus,
   fetchAnalyticsRealtimeReport,
   fetchAnalyticsDashboardReport,
+  fetchAnalyticsFunnelReport,
   isValidAnalyticsDateRange
 } from './server/analyticsProvider.ts';
 import type {
@@ -510,6 +511,20 @@ async function startServer() {
     const forceRefresh = req.query.refresh === '1';
     const report = await fetchAnalyticsDashboardReport(rawRange, forceRefresh);
     res.json(report);
+  });
+
+  // Admin-Only GA4 Guest Journey Funnel & Conversion Analytics Proxy
+  app.get('/api/analytics/funnel', async (req, res) => {
+    const admin = await requireAdminRequest(req, res, firebaseCfg);
+    if (!admin) return;
+    const rawRange = typeof req.query.range === 'string' ? req.query.range : '7d';
+    if (!isValidAnalyticsDateRange(rawRange)) {
+      res.status(400).json({ error: 'Invalid analytics date range. Use today, 7d, 30d, or all.' });
+      return;
+    }
+    const forceRefresh = req.query.refresh === '1';
+    const funnel = await fetchAnalyticsFunnelReport(rawRange, forceRefresh);
+    res.json(funnel);
   });
 
   // Authoritative Server-Side Gallery Lock & Drive Storage Status

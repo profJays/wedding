@@ -8,6 +8,7 @@ import {
   ChevronUp,
   Clock,
   ExternalLink,
+  GitBranch,
   Globe,
   Info,
   Loader2,
@@ -15,6 +16,7 @@ import {
   Pause,
   Play,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Smartphone,
   Tablet,
@@ -47,12 +49,14 @@ import {
   fetchAdminAnalyticsReport
 } from '../../services/analyticsApi';
 import {
+  clearEventPayloadAudit,
   getFrontendAnalyticsDiagnostics,
   refreshFrontendAnalyticsDiagnostics,
   sendAdminDiagnosticTestEvent,
   setAdminDebugModeEnabled,
   subscribeFrontendAnalyticsDiagnostics
 } from '../../services/analytics';
+import { GuestJourneyFunnelPanel } from './GuestJourneyFunnelPanel';
 
 const DATE_RANGE_OPTIONS: Array<{ id: AnalyticsDateRange; label: string }> = [
   { id: 'today', label: 'Today' },
@@ -116,6 +120,8 @@ interface AdminAnalyticsPanelProps {
 export const AdminAnalyticsPanel: React.FC<AdminAnalyticsPanelProps> = ({
   siteUrl = 'https://mary-joseph.com'
 }) => {
+  const [activeAnalyticsTab, setActiveAnalyticsTab] = useState<'overview' | 'funnel'>('overview');
+  const [funnelRefreshNonce, setFunnelRefreshNonce] = useState<number>(0);
   const [range, setRange] = useState<AnalyticsDateRange>('7d');
   const [chartGranularity, setChartGranularity] = useState<'daily' | 'weekly'>('daily');
   const [autoRefreshLive, setAutoRefreshLive] = useState<boolean>(true);
@@ -204,6 +210,7 @@ export const AdminAnalyticsPanel: React.FC<AdminAnalyticsPanelProps> = ({
 
   const handleManualRefresh = async () => {
     setRefreshingManual(true);
+    setFunnelRefreshNonce((prev) => prev + 1);
     try {
       await Promise.all([loadReport(range, true), loadRealtime(true)]);
     } finally {
@@ -233,26 +240,57 @@ export const AdminAnalyticsPanel: React.FC<AdminAnalyticsPanelProps> = ({
   // Derived Section Highlights
   const sectionInsights = useMemo(() => {
     if (!report || !report.available || !report.sectionMetricsAvailable) {
-      return { mostPopular: null, highestEngagement: null, lowestEngagement: null, maxViews: 1 };
+      return {
+        mostPopular: null,
+        highestEngagement: null,
+        lowestEngagement: null,
+        totalEngagementSeconds: 0
+      };
     }
     const populated = report.sections.filter((s) => s.views !== null);
     if (populated.length === 0) {
-      return { mostPopular: null, highestEngagement: null, lowestEngagement: null, maxViews: 1 };
+      return {
+        mostPopular: null,
+        highestEngagement: null,
+        lowestEngagement: null,
+        totalEngagementSeconds: 0
+      };
     }
 
     const withViews = populated.filter((s) => (s.views ?? 0) > 0);
+    const withEngagement = populated.filter(
+      (s) => (s.avgEngagementSeconds ?? 0) > 0 || (s.views ?? 0) > 0
+    );
     const byViews = [...populated].sort((a, b) => (b.views ?? 0) - (a.views ?? 0));
-    const byEngagement = [...withViews].sort(
+    const byEngagement = [...(withViews.length > 0 ? withViews : withEngagement)].sort(
       (a, b) => (b.avgEngagementSeconds ?? 0) - (a.avgEngagementSeconds ?? 0)
+    );
+    const totalEngagementSeconds = populated.reduce(
+      (sum, s) => sum + (s.totalEngagementSeconds ?? 0),
+      0
     );
 
     return {
       mostPopular: (byViews[0]?.views ?? 0) > 0 ? byViews[0] : null,
       highestEngagement: byEngagement.length > 0 ? byEngagement[0] : null,
       lowestEngagement: byEngagement.length > 1 ? byEngagement[byEngagement.length - 1] : null,
-      maxViews: Math.max(1, ...populated.map((s) => s.views ?? 0))
+      totalEngagementSeconds
     };
   }, [report]);
+
+  // Derived Event Payload Audit Summary
+  const payloadAuditSummary = useMemo(() => {
+    const entries = frontendDiag.eventPayloadAudit || [];
+    const fired = entries.filter((e) => e.firedCount > 0);
+    const dispatched = entries.filter((e) => e.dispatchedToGa4);
+    const withIssues = entries.filter((e) => e.issues.length > 0);
+    return {
+      totalRequired: entries.length,
+      firedCount: fired.length,
+      dispatchedCount: dispatched.length,
+      issueCount: withIssues.length
+    };
+  }, [frontendDiag.eventPayloadAudit]);
 
   // Derived Device & Location Totals
   const totalDeviceUsers = useMemo(
@@ -390,31 +428,70 @@ export const AdminAnalyticsPanel: React.FC<AdminAnalyticsPanelProps> = ({
           </div>
         </div>
 
-        {/* Date Filter Segmented Control + Admin Exclusion Notice */}
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-4 border-t border-[#07543E]/10">
-          <div
-            role="group"
-            aria-label="Analytics date range filter"
-            className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#FAF7F0] border border-[#07543E]/12 overflow-x-auto max-w-full"
-          >
-            {DATE_RANGE_OPTIONS.map((opt) => {
-              const active = range === opt.id;
-              return (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setRange(opt.id)}
-                  aria-pressed={active}
-                  className={`px-3.5 min-h-[38px] rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                    active
-                      ? 'bg-[#07543E] text-white'
-                      : 'text-[#262820]/75 hover:text-[#07543E] hover:bg-white'
-                  }`}
-                >
-                  {opt.label}
-                </button>
-              );
-            })}
+        {/* Analytics Sub-View Tabs + Date Filter Segmented Control */}
+        <div className="flex flex-col gap-3 pt-4 border-t border-[#07543E]/10">
+          <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+            {/* Primary Tab Switcher: Overview & Engagement | Guest Journey Funnel */}
+            <div
+              role="tablist"
+              aria-label="Analytics dashboard views"
+              className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#FAF7F0] border border-[#07543E]/15 overflow-x-auto max-w-full"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeAnalyticsTab === 'overview'}
+                onClick={() => setActiveAnalyticsTab('overview')}
+                className={`inline-flex items-center gap-2 px-4 min-h-[38px] rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  activeAnalyticsTab === 'overview'
+                    ? 'bg-[#07543E] text-white'
+                    : 'text-[#262820]/75 hover:text-[#07543E] hover:bg-white'
+                }`}
+              >
+                <BarChart3 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>Overview &amp; Engagement</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeAnalyticsTab === 'funnel'}
+                onClick={() => setActiveAnalyticsTab('funnel')}
+                className={`inline-flex items-center gap-2 px-4 min-h-[38px] rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                  activeAnalyticsTab === 'funnel'
+                    ? 'bg-[#07543E] text-white'
+                    : 'text-[#262820]/75 hover:text-[#07543E] hover:bg-white'
+                }`}
+              >
+                <GitBranch className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                <span>Guest Journey Funnel</span>
+              </button>
+            </div>
+
+            {/* Date Filter Segmented Control */}
+            <div
+              role="group"
+              aria-label="Analytics date range filter"
+              className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#FAF7F0] border border-[#07543E]/12 overflow-x-auto max-w-full"
+            >
+              {DATE_RANGE_OPTIONS.map((opt) => {
+                const active = range === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setRange(opt.id)}
+                    aria-pressed={active}
+                    className={`px-3.5 min-h-[38px] rounded-md text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+                      active
+                        ? 'bg-[#07543E] text-white'
+                        : 'text-[#262820]/75 hover:text-[#07543E] hover:bg-white'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           <div className="flex items-center gap-2 text-xs text-[#262820]/70">
@@ -560,7 +637,7 @@ export const AdminAnalyticsPanel: React.FC<AdminAnalyticsPanelProps> = ({
 
               <div className="space-y-1">
                 <p className="font-semibold text-[#07543E] flex items-center gap-1.5">
-                  {status?.customDimensionsRegistered ? (
+                  {report?.customDimensionsStatus?.allRegistered ? (
                     <CheckCircle2 className="w-4 h-4 text-[#07543E]" aria-hidden="true" />
                   ) : (
                     <Info className="w-4 h-4 text-[#737746]" aria-hidden="true" />
@@ -568,13 +645,76 @@ export const AdminAnalyticsPanel: React.FC<AdminAnalyticsPanelProps> = ({
                   <span>3. GA4 Custom Dimensions (Event-Scoped)</span>
                 </p>
                 <p className="text-xs text-[#262820]/75 leading-relaxed">
-                  In GA4 Admin → Custom definitions, register event-scoped dimensions:{' '}
-                  <code className="font-mono font-semibold">section_name</code>,{' '}
-                  <code className="font-mono font-semibold">interaction_type</code>, and{' '}
-                  <code className="font-mono font-semibold">interaction_status</code> to unlock per-section engagement and completed vs. failed breakdowns.
+                  {report?.customDimensionsStatus?.allRegistered ? (
+                    <>
+                      Verified registered in GA4 Property via metadata:{' '}
+                      <code className="font-mono font-semibold">section_name</code>,{' '}
+                      <code className="font-mono font-semibold">interaction_status</code>, and{' '}
+                      <code className="font-mono font-semibold">interaction_type</code>. Note: GA4 custom dimensions apply only to events received after registration (4–24h batch processing).
+                    </>
+                  ) : (
+                    <>
+                      In GA4 Admin → Custom definitions, register event-scoped dimensions:{' '}
+                      <code className="font-mono font-semibold">section_name</code>,{' '}
+                      <code className="font-mono font-semibold">interaction_type</code>, and{' '}
+                      <code className="font-mono font-semibold">interaction_status</code> to unlock per-section engagement and completed vs. failed breakdowns.
+                    </>
+                  )}
                 </p>
               </div>
             </div>
+
+            {/* Live Server-Verified GA4 Property Custom Dimensions Status */}
+            {report?.customDimensionsStatus && (
+              <div className="p-3.5 rounded-lg bg-white border border-[#07543E]/12 space-y-2.5">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+                  <p className="font-semibold text-[#07543E] text-xs sm:text-sm">
+                    GA4 Property Custom Dimensions Verification (Server Metadata)
+                  </p>
+                  <span className="text-[11px] text-[#737746]">
+                    Verified {formatTimestamp(report.customDimensionsStatus.verifiedAt)}
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                  {report.customDimensionsStatus.dimensions.map((dim) => (
+                    <div
+                      key={dim.parameterName}
+                      className="p-3 rounded-lg bg-[#FAF7F0] border border-[#07543E]/12 space-y-1 text-xs"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <code className="font-mono font-semibold text-[#07543E]">
+                          {dim.parameterName}
+                        </code>
+                        <span
+                          className={`text-[11px] font-semibold px-2 py-0.5 rounded-full ${
+                            dim.registeredInGa4
+                              ? 'bg-[#07543E]/10 text-[#07543E]'
+                              : 'bg-amber-100 text-amber-900'
+                          }`}
+                        >
+                          {dim.registeredInGa4 ? 'Registered' : 'Not Registered'}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-[#262820]/70 font-mono">
+                        {dim.apiName}
+                        {dim.uiName ? ` · "${dim.uiName}"` : ''}
+                      </p>
+                      <p className="text-[11px] text-[#262820]/80">
+                        {!dim.registeredInGa4
+                          ? 'Register as event-scoped custom dimension in GA4 Admin.'
+                          : dim.dataPopulated
+                          ? `Populated in GA4 (${dim.populatedRowCount.toLocaleString()} dimension row${
+                              dim.populatedRowCount === 1 ? '' : 's'
+                            })`
+                          : dim.unattributedEventCount > 0
+                          ? `Awaiting post-registration GA4 processing (${dim.unattributedEventCount.toLocaleString()} pre-registration events without dimension values)`
+                          : 'Awaiting first post-registration events (4–24h standard processing)'}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* Frontend Tag Diagnostics & Temporary Admin DebugView Testing */}
             <div className="pt-4 border-t border-[#07543E]/15 space-y-4">
@@ -842,13 +982,174 @@ export const AdminAnalyticsPanel: React.FC<AdminAnalyticsPanelProps> = ({
                   </div>
                 )}
               </div>
+
+              {/* Event Payload Validation Audit (PII-Free Session Inspector) */}
+              <div className="p-3.5 rounded-lg bg-white border border-[#07543E]/12 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="space-y-0.5">
+                    <p className="font-semibold text-[#07543E] text-xs sm:text-sm">
+                      Event Payload Validation Audit (This Browser Session · PII-Free)
+                    </p>
+                    <p className="text-xs text-[#262820]/70 leading-relaxed">
+                      Verifies every section and wedding experience event carries{' '}
+                      <code className="font-mono">section_name</code>,{' '}
+                      <code className="font-mono">interaction_type</code>, and{' '}
+                      <code className="font-mono">interaction_status</code> without PII. Enable Temporary DebugView Mode above, visit the website in this tab to trigger interactions, then return here to inspect captured payloads.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="text-xs font-medium text-[#737746] tabular-nums">
+                      {payloadAuditSummary.firedCount}/{payloadAuditSummary.totalRequired} fired ·{' '}
+                      {payloadAuditSummary.dispatchedCount} sent to GA4
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => clearEventPayloadAudit()}
+                      className="inline-flex items-center gap-1 px-2.5 min-h-[32px] rounded-md border border-[#07543E]/20 bg-[#FAF7F0] hover:bg-white text-[11px] font-semibold text-[#07543E] cursor-pointer"
+                    >
+                      <RotateCcw className="w-3 h-3" aria-hidden="true" />
+                      <span>Clear Log</span>
+                    </button>
+                  </div>
+                </div>
+
+                {payloadAuditSummary.issueCount > 0 ? (
+                  <div className="p-2.5 rounded-md bg-red-50 border border-red-200 text-xs text-red-900">
+                    <strong>{payloadAuditSummary.issueCount} event payload issue(s) detected</strong> — review highlighted rows below.
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-[#07543E] bg-[#07543E]/5 border border-[#07543E]/12 rounded-md px-3 py-1.5">
+                    Schema check: 0 missing or inconsistent custom dimension parameters detected in this session.
+                  </p>
+                )}
+
+                <div className="overflow-x-auto max-h-96 overflow-y-auto border border-[#07543E]/10 rounded-lg">
+                  <table className="w-full text-left border-collapse text-[11px] sm:text-xs">
+                    <thead className="bg-[#FAF7F0] sticky top-0 z-10">
+                      <tr className="border-b border-[#07543E]/15 text-[#737746] uppercase tracking-wider text-[10px]">
+                        <th className="py-2 px-2.5 font-semibold">Event Name</th>
+                        <th className="py-2 px-2 font-semibold text-center">GA4 Dispatch</th>
+                        <th className="py-2 px-2 font-semibold text-center">section_name</th>
+                        <th className="py-2 px-2 font-semibold text-center">interaction_type</th>
+                        <th className="py-2 px-2 font-semibold text-center">interaction_status</th>
+                        <th className="py-2 px-2.5 font-semibold">Latest Sanitized Payload / Expected</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-[#07543E]/10">
+                      {(frontendDiag.eventPayloadAudit || []).map((entry) => {
+                        const hasFired = entry.firedCount > 0;
+                        const hasIssues = entry.issues.length > 0;
+                        return (
+                          <tr
+                            key={entry.eventName}
+                            className={hasIssues ? 'bg-red-50/70' : 'hover:bg-[#FAF7F0]/60'}
+                          >
+                            <td className="py-2 px-2.5 align-top">
+                              <p className="font-mono font-semibold text-[#07543E]">
+                                {entry.eventName}
+                              </p>
+                              <p className="text-[10px] text-[#737746]">
+                                {entry.category}
+                                {hasFired ? ` · ${entry.firedCount}×` : ''}
+                              </p>
+                            </td>
+                            <td className="py-2 px-2 text-center align-top whitespace-nowrap">
+                              {!hasFired ? (
+                                <span className="text-[#262820]/45">Not fired</span>
+                              ) : entry.dispatchedToGa4 ? (
+                                <span className="inline-flex items-center gap-1 text-[#07543E] font-semibold">
+                                  <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
+                                  <span>Sent ({entry.dispatchedCount})</span>
+                                </span>
+                              ) : (
+                                <span className="text-amber-800 font-medium">
+                                  Suppressed ({entry.suppressedCount})
+                                </span>
+                              )}
+                            </td>
+                            <td className="py-2 px-2 text-center align-top">
+                              {!hasFired ? (
+                                <span className="text-[#262820]/40">—</span>
+                              ) : entry.hasSectionName ? (
+                                <CheckCircle2
+                                  className="w-3.5 h-3.5 text-[#07543E] inline-block"
+                                  aria-label="section_name present"
+                                />
+                              ) : (
+                                <AlertCircle
+                                  className="w-3.5 h-3.5 text-red-700 inline-block"
+                                  aria-label="section_name missing"
+                                />
+                              )}
+                            </td>
+                            <td className="py-2 px-2 text-center align-top">
+                              {!hasFired ? (
+                                <span className="text-[#262820]/40">—</span>
+                              ) : entry.hasInteractionType ? (
+                                <CheckCircle2
+                                  className="w-3.5 h-3.5 text-[#07543E] inline-block"
+                                  aria-label="interaction_type present"
+                                />
+                              ) : (
+                                <AlertCircle
+                                  className="w-3.5 h-3.5 text-red-700 inline-block"
+                                  aria-label="interaction_type missing"
+                                />
+                              )}
+                            </td>
+                            <td className="py-2 px-2 text-center align-top">
+                              {!hasFired ? (
+                                <span className="text-[#262820]/40">—</span>
+                              ) : entry.hasInteractionStatus ? (
+                                <CheckCircle2
+                                  className="w-3.5 h-3.5 text-[#07543E] inline-block"
+                                  aria-label="interaction_status present"
+                                />
+                              ) : (
+                                <AlertCircle
+                                  className="w-3.5 h-3.5 text-red-700 inline-block"
+                                  aria-label="interaction_status missing"
+                                />
+                              )}
+                            </td>
+                            <td className="py-2 px-2.5 align-top max-w-xs">
+                              {entry.latestParams ? (
+                                <div className="space-y-1">
+                                  <code className="block font-mono text-[10px] leading-snug text-[#262820]/85 break-all bg-[#FAF7F0] px-2 py-1 rounded border border-[#07543E]/10">
+                                    {JSON.stringify(entry.latestParams)}
+                                  </code>
+                                  {hasIssues && (
+                                    <p className="text-[10px] font-semibold text-red-700">
+                                      {entry.issues.join(' · ')}
+                                    </p>
+                                  )}
+                                </div>
+                              ) : (
+                                <span className="text-[10px] text-[#262820]/55 font-mono">
+                                  section_name: {entry.expectedSectionName} · type:{' '}
+                                  {entry.expectedInteractionType} · status:{' '}
+                                  {entry.allowedStatuses.join('|')}
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
             </div>
           </div>
         )}
       </section>
 
-      {/* GA4 Standard / Intraday Processing Notice (shown when Realtime is active while runReport tables are still processing) */}
-      {isProcessingDelay && report?.dataStateMessage && (
+      {activeAnalyticsTab === 'funnel' ? (
+        <GuestJourneyFunnelPanel range={range} refreshNonce={funnelRefreshNonce} />
+      ) : (
+        <>
+          {/* GA4 Standard / Intraday Processing Notice (shown when Realtime is active while runReport tables are still processing) */}
+          {isProcessingDelay && report?.dataStateMessage && (
         <div
           role="status"
           className="p-4 sm:p-5 rounded-xl bg-[#FAF7F0] border border-[#C5A04A]/50 text-xs sm:text-sm text-[#262820] flex items-start gap-3 leading-relaxed"
@@ -1248,12 +1549,23 @@ export const AdminAnalyticsPanel: React.FC<AdminAnalyticsPanelProps> = ({
         </div>
 
         {isGa4Connected && !report?.sectionMetricsAvailable && (
-          <div className="p-3.5 rounded-lg bg-[#FAF7F0] border border-[#C5A04A]/40 text-xs text-[#262820]/85 flex items-start gap-2">
-            <Info className="w-4 h-4 text-[#C5A04A] shrink-0 mt-0.5" aria-hidden="true" />
+          <div className="p-3.5 rounded-lg bg-[#FAF7F0] border border-[#C5A04A]/40 text-xs text-[#262820]/85 flex items-start gap-2 leading-relaxed">
+            {report?.sectionMetricsState === 'awaiting_data' ||
+            report?.sectionMetricsState === 'processing_delay' ? (
+              <Clock className="w-4 h-4 text-[#C5A04A] shrink-0 mt-0.5" aria-hidden="true" />
+            ) : (
+              <Info className="w-4 h-4 text-[#C5A04A] shrink-0 mt-0.5" aria-hidden="true" />
+            )}
             <span>
-              Section-level tracking events (<code className="font-mono">section_view</code> and{' '}
-              <code className="font-mono">section_engagement</code>) are active on the website. Register the event-scoped custom dimension{' '}
-              <code className="font-mono font-semibold">section_name</code> in GA4 Admin → Custom definitions to populate per-section metrics below.
+              {report?.sectionMetricsMessage ? (
+                report.sectionMetricsMessage
+              ) : (
+                <>
+                  Section-level tracking events (<code className="font-mono">section_view</code> and{' '}
+                  <code className="font-mono">section_engagement</code>) are active on the website. Register the event-scoped custom dimension{' '}
+                  <code className="font-mono font-semibold">section_name</code> in GA4 Admin → Custom definitions to populate per-section metrics below.
+                </>
+              )}
             </span>
           </div>
         )}
@@ -1355,14 +1667,17 @@ export const AdminAnalyticsPanel: React.FC<AdminAnalyticsPanelProps> = ({
                 <th className="py-2.5 px-3 font-semibold text-right">Total Views</th>
                 <th className="py-2.5 px-3 font-semibold text-right">Avg. Active Time</th>
                 <th className="py-2.5 px-3 font-semibold text-right">Total Active Time</th>
-                <th className="py-2.5 pl-4 font-semibold w-40 hidden sm:table-cell">Relative Share</th>
+                <th className="py-2.5 pl-4 font-semibold w-44 hidden sm:table-cell">
+                  Share of Engagement
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-[#07543E]/10">
               {(report?.sections || []).map((sec) => {
-                const sharePct =
-                  sec.views !== null && sectionInsights.maxViews > 0
-                    ? Math.round((sec.views / sectionInsights.maxViews) * 100)
+                const sharePct = sec.engagementSharePct;
+                const barWidth =
+                  sharePct !== null && Number.isFinite(sharePct)
+                    ? Math.min(100, Math.max(0, sharePct))
                     : 0;
                 return (
                   <tr key={sec.sectionKey} className="hover:bg-[#FAF7F0]/70 transition-colors">
@@ -1377,12 +1692,21 @@ export const AdminAnalyticsPanel: React.FC<AdminAnalyticsPanelProps> = ({
                       {formatDuration(sec.totalEngagementSeconds)}
                     </td>
                     <td className="py-3 pl-4 hidden sm:table-cell">
-                      <div className="w-full h-2 rounded-full bg-[#07543E]/10 overflow-hidden">
-                        <div
-                          className="h-full bg-[#C5A04A] rounded-full"
-                          style={{ width: `${sharePct}%` }}
-                        />
-                      </div>
+                      {sharePct === null ? (
+                        <span className="text-xs text-[#262820]/45">—</span>
+                      ) : (
+                        <div className="flex items-center gap-2">
+                          <div className="flex-1 h-2 rounded-full bg-[#07543E]/10 overflow-hidden">
+                            <div
+                              className="h-full bg-[#C5A04A] rounded-full"
+                              style={{ width: `${barWidth}%` }}
+                            />
+                          </div>
+                          <span className="text-xs tabular-nums text-[#262820]/80 w-10 text-right">
+                            {sharePct.toFixed(sharePct >= 10 || sharePct === 0 ? 0 : 1)}%
+                          </span>
+                        </div>
+                      )}
                     </td>
                   </tr>
                 );
@@ -1411,11 +1735,22 @@ export const AdminAnalyticsPanel: React.FC<AdminAnalyticsPanelProps> = ({
         </div>
 
         {isGa4Connected && !report?.interactionStatusAvailable && (
-          <div className="p-3.5 rounded-lg bg-[#FAF7F0] border border-[#C5A04A]/40 text-xs text-[#262820]/85 flex items-start gap-2">
-            <Info className="w-4 h-4 text-[#C5A04A] shrink-0 mt-0.5" aria-hidden="true" />
+          <div className="p-3.5 rounded-lg bg-[#FAF7F0] border border-[#C5A04A]/40 text-xs text-[#262820]/85 flex items-start gap-2 leading-relaxed">
+            {report?.interactionStatusState === 'awaiting_data' ||
+            report?.interactionStatusState === 'processing_delay' ? (
+              <Clock className="w-4 h-4 text-[#C5A04A] shrink-0 mt-0.5" aria-hidden="true" />
+            ) : (
+              <Info className="w-4 h-4 text-[#C5A04A] shrink-0 mt-0.5" aria-hidden="true" />
+            )}
             <span>
-              Event counts are live. Register the event-scoped custom dimension{' '}
-              <code className="font-mono font-semibold">interaction_status</code> in GA4 Admin to break out failed vs. completed attempts on RSVP, Song Suggestions, Gifting copies, and Guest Uploads.
+              {report?.interactionStatusMessage ? (
+                report.interactionStatusMessage
+              ) : (
+                <>
+                  Event counts are live. Register the event-scoped custom dimension{' '}
+                  <code className="font-mono font-semibold">interaction_status</code> in GA4 Admin to break out failed vs. completed attempts on RSVP, Song Suggestions, Gifting copies, and Guest Uploads.
+                </>
+              )}
             </span>
           </div>
         )}
@@ -1823,6 +2158,8 @@ export const AdminAnalyticsPanel: React.FC<AdminAnalyticsPanelProps> = ({
           )}
         </section>
       </div>
+        </>
+      )}
 
       {/* Subtle Loading Footer Indicator when refreshing in background */}
       {refreshingManual && (

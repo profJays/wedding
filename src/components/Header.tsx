@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { Menu, Pause, Play, X } from 'lucide-react';
 import { AppView, VisibilitySettingsData } from '../types';
 import { DEFAULT_VISIBILITY_SETTINGS } from '../utils/visibilitySettings';
@@ -33,6 +33,14 @@ export const Header: React.FC<HeaderProps> = ({
   onGoChallenge
 }) => {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [musicHovered, setMusicHovered] = useState(false);
+  const [musicFocused, setMusicFocused] = useState(false);
+  const [introAttentionActive, setIntroAttentionActive] = useState(false);
+  const [tapFeedbackActive, setTapFeedbackActive] = useState(false);
+
+  const hasPlayedIntroRef = useRef(false);
+  const pointerInteractingRef = useRef(false);
+  const tapFeedbackTimerRef = useRef<number | null>(null);
 
   const { sections, experience } = visibilitySettings;
 
@@ -65,10 +73,73 @@ export const Header: React.FC<HeaderProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [mobileMenuOpen]);
 
+  // Brief one-time attention cue when the main website opens with music enabled
+  useEffect(() => {
+    if (!showMusicToggle || !hasMusicTrack || activeView !== 'website') {
+      return;
+    }
+    if (hasPlayedIntroRef.current) {
+      return;
+    }
+    hasPlayedIntroRef.current = true;
+
+    let endTimer: number | undefined;
+    const startTimer = window.setTimeout(() => {
+      setIntroAttentionActive(true);
+      endTimer = window.setTimeout(() => {
+        setIntroAttentionActive(false);
+      }, 3400);
+    }, 550);
+
+    return () => {
+      window.clearTimeout(startTimer);
+      if (endTimer !== undefined) {
+        window.clearTimeout(endTimer);
+      }
+    };
+  }, [showMusicToggle, hasMusicTrack, activeView]);
+
+  useEffect(() => {
+    return () => {
+      if (tapFeedbackTimerRef.current !== null) {
+        window.clearTimeout(tapFeedbackTimerRef.current);
+      }
+    };
+  }, []);
+
   const handleSectionClick = (sectionId: string) => {
     setMobileMenuOpen(false);
     onNavigateSection(sectionId);
   };
+
+  const handleMusicButtonClick = () => {
+    setIntroAttentionActive(false);
+    setMusicFocused(false);
+    onToggleMusic?.();
+
+    if (hasMusicTrack) {
+      if (tapFeedbackTimerRef.current !== null) {
+        window.clearTimeout(tapFeedbackTimerRef.current);
+      }
+      setTapFeedbackActive(true);
+      tapFeedbackTimerRef.current = window.setTimeout(() => {
+        setTapFeedbackActive(false);
+        tapFeedbackTimerRef.current = null;
+      }, 1600);
+    }
+  };
+
+  const musicTooltipText = !hasMusicTrack
+    ? 'Wedding track not uploaded yet'
+    : isMusicPlaying
+    ? 'Music playing · Tap to pause'
+    : 'Music paused · Tap to play';
+
+  const showMusicTooltip =
+    showMusicToggle &&
+    (musicHovered ||
+      musicFocused ||
+      (hasMusicTrack && (introAttentionActive || tapFeedbackActive)));
 
   return (
     <header className="w-full border-b border-[#C5A04A]/25 bg-[#FAF7F0]/95 backdrop-blur-md sticky top-0 z-30">
@@ -100,39 +171,91 @@ export const Header: React.FC<HeaderProps> = ({
           </nav>
         </div>
 
-        {/* Center Track: Discreet, centered background music Play/Pause icon */}
-        <div className="flex items-center justify-center shrink-0">
+        {/* Center Track: Centered, compact & discoverable background music Play/Pause control */}
+        <div className="relative flex items-center justify-center shrink-0">
           {showMusicToggle ? (
-            <button
-              type="button"
-              onClick={onToggleMusic}
-              aria-label={
-                isMusicPlaying
-                  ? 'Pause background music'
-                  : hasMusicTrack
-                  ? 'Play background music'
-                  : 'Background music (no track uploaded)'
-              }
-              aria-pressed={isMusicPlaying}
-              title={
-                isMusicPlaying
-                  ? 'Pause music'
-                  : hasMusicTrack
-                  ? 'Play music'
-                  : 'Wedding track not uploaded yet'
-              }
-              className={`inline-flex items-center justify-center w-11 h-11 rounded-full transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#07543E] ${
-                hasMusicTrack
-                  ? 'text-[#07543E]/80 hover:text-[#07543E] hover:bg-[#07543E]/8 active:bg-[#07543E]/12'
-                  : 'text-[#07543E]/40 hover:text-[#07543E]/65'
-              }`}
-            >
-              {isMusicPlaying ? (
-                <Pause className="w-4 h-4" strokeWidth={2} aria-hidden="true" />
-              ) : (
-                <Play className="w-4 h-4 ml-0.5" strokeWidth={2} aria-hidden="true" />
+            <>
+              {/* Gentle breathing halo & subtle ripple while music is actively playing */}
+              {hasMusicTrack && isMusicPlaying && (
+                <>
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute -inset-1 rounded-full border border-[#C5A04A]/55 bg-[#07543E]/10 animate-music-halo"
+                  />
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute -inset-1 rounded-full border border-[#07543E]/30 animate-music-ripple"
+                  />
+                </>
               )}
-            </button>
+
+              <button
+                type="button"
+                onPointerDown={() => {
+                  pointerInteractingRef.current = true;
+                }}
+                onPointerEnter={(e) => {
+                  if (e.pointerType === 'mouse') {
+                    setMusicHovered(true);
+                  }
+                }}
+                onPointerLeave={() => {
+                  setMusicHovered(false);
+                }}
+                onFocus={() => {
+                  if (!pointerInteractingRef.current) {
+                    setMusicFocused(true);
+                  }
+                  pointerInteractingRef.current = false;
+                }}
+                onBlur={() => {
+                  setMusicFocused(false);
+                  pointerInteractingRef.current = false;
+                }}
+                onClick={handleMusicButtonClick}
+                aria-label={musicTooltipText}
+                aria-pressed={isMusicPlaying}
+                title={musicTooltipText}
+                data-music-playing={isMusicPlaying ? 'true' : 'false'}
+                className={`relative z-10 inline-flex items-center justify-center w-11 h-11 rounded-full transition-all duration-200 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#07543E] focus-visible:ring-offset-2 focus-visible:ring-offset-[#FAF7F0] ${
+                  !hasMusicTrack
+                    ? 'text-[#07543E]/40 border border-[#07543E]/15 hover:text-[#07543E]/65'
+                    : isMusicPlaying
+                    ? 'bg-[#07543E]/12 text-[#07543E] border border-[#C5A04A]/75 shadow-[0_2px_10px_-2px_rgba(7,84,62,0.22)] hover:bg-[#07543E]/18 active:scale-95'
+                    : 'bg-[#FFFDF8] text-[#07543E] border border-[#C5A04A]/60 shadow-xs hover:bg-[#07543E]/8 hover:border-[#07543E]/35 active:scale-95'
+                } ${hasMusicTrack && introAttentionActive ? 'animate-music-intro' : ''}`}
+              >
+                {hasMusicTrack && isMusicPlaying ? (
+                  <span className="inline-flex items-center justify-center gap-1" aria-hidden="true">
+                    <Pause className="w-3.5 h-3.5 shrink-0" strokeWidth={2.2} />
+                    <span className="inline-flex items-end gap-[2px] h-3.5">
+                      <span className="w-[2px] h-3 rounded-full bg-[#C5A04A] animate-music-eq-1" />
+                      <span className="w-[2px] h-3.5 rounded-full bg-[#07543E] animate-music-eq-2" />
+                      <span className="w-[2px] h-2.5 rounded-full bg-[#C5A04A] animate-music-eq-3" />
+                    </span>
+                  </span>
+                ) : isMusicPlaying ? (
+                  <Pause className="w-4 h-4" strokeWidth={2} aria-hidden="true" />
+                ) : (
+                  <Play className="w-4 h-4 ml-0.5" strokeWidth={2.1} aria-hidden="true" />
+                )}
+              </button>
+
+              {/* Contextual floating label/tooltip below sticky top control */}
+              <div
+                role="status"
+                aria-hidden={!showMusicTooltip}
+                className={`pointer-events-none absolute top-full left-1/2 -translate-x-1/2 mt-2 z-40 whitespace-nowrap rounded-lg bg-[#073B2B] text-[#FAF7F0] border border-[#C5A04A]/50 px-2.5 py-1 text-[11px] font-medium tracking-wide shadow-lg transition-opacity duration-200 ${
+                  showMusicTooltip ? 'opacity-100' : 'opacity-0'
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className="absolute -top-1 left-1/2 -translate-x-1/2 w-2 h-2 rotate-45 bg-[#073B2B] border-l border-t border-[#C5A04A]/50"
+                />
+                <span>{musicTooltipText}</span>
+              </div>
+            </>
           ) : (
             <span aria-hidden="true" className="w-0 h-11" />
           )}

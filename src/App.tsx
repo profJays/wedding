@@ -43,6 +43,7 @@ import {
   isAdminDebugModeEnabled,
   setAnalyticsAdminExclusion,
   trackChallengeCompleted,
+  trackChallengeSkipped,
   trackChallengeStarted,
   trackVirtualPageView
 } from './services/analytics';
@@ -353,6 +354,7 @@ export default function App() {
   // Skips the challenge directly to the main wedding website without marking challenge passed or unlocking puzzle rewards
   const handleSkipChallenge = () => {
     clearAdminHash();
+    trackChallengeSkipped();
     if (!visibilitySettings.experience.mainWebsite) {
       setView('maintenance');
       window.scrollTo({ top: 0, behavior: 'smooth' });
