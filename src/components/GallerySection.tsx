@@ -12,7 +12,10 @@ import {
   Maximize2,
   RotateCcw,
   Info,
-  Trash2
+  Trash2,
+  Camera,
+  Sparkles,
+  ShieldCheck
 } from 'lucide-react';
 import { AUTHORITATIVE_GALLERY_LOCK_MESSAGE } from '../data/weddingSite';
 import {
@@ -21,6 +24,7 @@ import {
   uploadGalleryMediaFiles
 } from '../services/weddingRepository';
 import {
+  CelebrationModeId,
   GalleryItem,
   GalleryServerStatus,
   SectionTypographyElements,
@@ -28,6 +32,16 @@ import {
 } from '../types';
 import { GallerySlideshow } from './GallerySlideshow';
 import { getSectionTypographyProps } from '../utils/typography';
+import {
+  DEFAULT_EARLY_CELEBRATION_HEADING,
+  DEFAULT_EARLY_CELEBRATION_MESSAGE,
+  DEFAULT_EARLY_CELEBRATION_UNLOCK_EPOCH_MS,
+  DEFAULT_POST_EVENT_GALLERY_HEADING,
+  DEFAULT_POST_EVENT_GALLERY_REMINDER,
+  DEFAULT_POST_EVENT_GALLERY_SUPPORTING,
+  formatWatDateTimeDisplay,
+  parseWatDateTimeToEpochMs
+} from '../utils/celebrationModes';
 import {
   FILE_INPUT_ACCEPT,
   MAX_BATCH_FILES,
@@ -52,6 +66,10 @@ interface GallerySectionProps {
   slideshowAutoplay?: boolean;
   slideshowIntervalMs?: number;
   typography?: SectionTypographyElements;
+  celebrationMode?: CelebrationModeId;
+  isAdminPreview?: boolean;
+  isAuthorizedAdmin?: boolean;
+  earlyUnlockMs?: number;
 }
 
 interface UnlockCountdown {
@@ -88,14 +106,21 @@ export const GallerySection: React.FC<GallerySectionProps> = ({
   slideshowItems = [],
   slideshowAutoplay = true,
   slideshowIntervalMs = 5000,
-  typography
+  typography,
+  celebrationMode = 'countdown',
+  isAdminPreview = false,
+  isAuthorizedAdmin = false,
+  earlyUnlockMs
 }) => {
   const sectionTypoProps = getSectionTypographyProps('gallery', typography);
   const [serverStatus, setServerStatus] = useState<GalleryServerStatus | null>(null);
   const [serverOffsetMs, setServerOffsetMs] = useState<number>(0);
   const [statusError, setStatusError] = useState<string | null>(null);
+  const fallbackUnlockEpochMs =
+    earlyUnlockMs ??
+    parseWatDateTimeToEpochMs(galleryUnlockISO, DEFAULT_EARLY_CELEBRATION_UNLOCK_EPOCH_MS);
   const [countdown, setCountdown] = useState<UnlockCountdown>(() =>
-    computeCountdownFromServerOffset(new Date(galleryUnlockISO).getTime(), 0)
+    computeCountdownFromServerOffset(fallbackUnlockEpochMs, 0)
   );
   const [approvedItems, setApprovedItems] = useState<GalleryItem[]>([]);
   const [lightboxItem, setLightboxItem] = useState<GalleryItem | null>(null);
@@ -134,14 +159,14 @@ export const GallerySection: React.FC<GallerySectionProps> = ({
   }, [galleryUnlockISO]);
 
   useEffect(() => {
-    const targetMs = serverStatus?.unlockAtEpochMs ?? new Date(galleryUnlockISO).getTime();
+    const targetMs = serverStatus?.unlockAtEpochMs ?? fallbackUnlockEpochMs;
     const tick = () => {
       setCountdown(computeCountdownFromServerOffset(targetMs, serverOffsetMs));
     };
     tick();
     const id = window.setInterval(tick, 1000);
     return () => window.clearInterval(id);
-  }, [serverStatus, serverOffsetMs, galleryUnlockISO]);
+  }, [serverStatus, serverOffsetMs, fallbackUnlockEpochMs]);
 
   useEffect(() => {
     if (!galleryPublicEnabled) {
@@ -168,9 +193,41 @@ export const GallerySection: React.FC<GallerySectionProps> = ({
 
   const isGuestUploadsVisible =
     guestUploadsEnabled && serverStatus?.guestUploadsEnabled !== false;
-  const isServerUnlocked = Boolean(
-    isGuestUploadsVisible && serverStatus?.isUnlocked && countdown.unlocked
+  const isPostEventMode = celebrationMode === 'thank_you';
+  const isEarlyCelebrationMode = celebrationMode === 'early_celebration';
+  const isWeddingDayMode =
+    celebrationMode === 'wedding_day_pre_ceremony' ||
+    celebrationMode === 'wedding_day_ceremony';
+  const modeExpectsGalleryOpen =
+    isEarlyCelebrationMode || isWeddingDayMode || isPostEventMode;
+
+  // Safe admin-only pre-unlock preview: strictly requires verified admin session + explicit preview mode.
+  // Ordinary visitors can NEVER enter this branch; their uploads stay strictly server-enforced.
+  const isSafeAdminUploadPreview = Boolean(
+    isAuthorizedAdmin && isAdminPreview && modeExpectsGalleryOpen
   );
+
+  // If the admin is previewing Countdown Mode on/after unlock date, simulate the locked state visually.
+  const isAdminSimulatingLocked = Boolean(
+    isAuthorizedAdmin && isAdminPreview && celebrationMode === 'countdown'
+  );
+
+  const isServerUnlocked = Boolean(
+    isGuestUploadsVisible &&
+      !isAdminSimulatingLocked &&
+      ((serverStatus?.isUnlocked && countdown.unlocked) || isSafeAdminUploadPreview)
+  );
+
+  const effectiveUnlockDisplayMs =
+    serverStatus?.unlockAtEpochMs ?? fallbackUnlockEpochMs;
+  const effectiveUnlockFormattedWat = formatWatDateTimeDisplay(effectiveUnlockDisplayMs);
+
+  const scrollToGalleryAnchor = (anchorId: string) => {
+    const el = document.getElementById(anchorId);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  };
 
   const activeLimits = useMemo(
     () => ({
@@ -267,10 +324,18 @@ export const GallerySection: React.FC<GallerySectionProps> = ({
     );
 
     try {
+      // When an authorized admin safely tests the upload form in Admin Preview before the
+      // live scheduled unlock, authenticate with admin credentials while keeping status='pending'
+      // so test uploads enter moderation and NEVER auto-publish to guests.
+      const useSafeAdminTestAuth = Boolean(
+        isSafeAdminUploadPreview && !(serverStatus?.isUnlocked && countdown.unlocked)
+      );
       const outcome = await uploadGalleryMediaFiles({
         entries: entriesToSend.map((entry) => ({ id: entry.id, file: entry.file })),
         guestName,
         caption,
+        isAdmin: useSafeAdminTestAuth,
+        forceStatus: useSafeAdminTestAuth ? 'pending' : undefined,
         onProgress: setUploadProgress
       });
 
@@ -369,38 +434,86 @@ export const GallerySection: React.FC<GallerySectionProps> = ({
             data-typo="label"
             className="text-xs sm:text-sm uppercase tracking-[0.22em] text-[#737746] font-semibold mb-2"
           >
-            Wedding Gallery
+            {isPostEventMode
+              ? 'Wedding Memories · 12.12.2026'
+              : isWeddingDayMode
+              ? 'Wedding Day Gallery · 12.12.2026'
+              : isEarlyCelebrationMode
+              ? 'Early Celebration · Gallery Now Open'
+              : 'Wedding Gallery'}
           </p>
           <h2
             data-typo="heading"
             className="font-serif text-[34px] sm:text-5xl font-semibold text-[#07543E] text-balance leading-tight mb-4"
           >
-            Moments Shared With Us
+            {isPostEventMode
+              ? DEFAULT_POST_EVENT_GALLERY_HEADING
+              : isWeddingDayMode
+              ? 'Capture & Share Our Wedding Day'
+              : isEarlyCelebrationMode
+              ? DEFAULT_EARLY_CELEBRATION_HEADING
+              : 'Moments Shared With Us'}
           </h2>
           <p
             data-typo="body"
             className="text-base sm:text-lg text-[#262820]/80 leading-relaxed"
           >
-            {isGuestUploadsVisible
+            {isPostEventMode
+              ? DEFAULT_POST_EVENT_GALLERY_SUPPORTING
+              : isWeddingDayMode
+              ? 'Help us relive every smile, prayer, dance, and joyful moment through your eyes. Share your photos and videos with us throughout the celebration.'
+              : isEarlyCelebrationMode
+              ? DEFAULT_EARLY_CELEBRATION_MESSAGE
+              : isGuestUploadsVisible
               ? AUTHORITATIVE_GALLERY_LOCK_MESSAGE
               : 'Explore curated highlights and treasured memories from our celebration.'}
           </p>
+
+          {/* Post-Event Prominent Action Buttons */}
+          {isPostEventMode && (
+            <div className="mt-7 flex flex-col sm:flex-row items-stretch sm:items-center justify-center gap-3">
+              {isGuestUploadsVisible && (
+                <button
+                  type="button"
+                  onClick={() => scrollToGalleryAnchor('gallery-upload')}
+                  className="inline-flex items-center justify-center gap-2 px-6 py-3.5 min-h-[48px] rounded-xl bg-[#07543E] hover:bg-[#073B2B] text-white text-xs sm:text-sm font-bold uppercase tracking-[0.14em] transition-colors shadow-md cursor-pointer"
+                >
+                  <Upload className="w-4 h-4 text-[#F3E5AB]" />
+                  <span>UPLOAD YOUR WEDDING MOMENTS</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => scrollToGalleryAnchor('gallery-collection')}
+                className="inline-flex items-center justify-center gap-2 px-6 py-3.5 min-h-[48px] rounded-xl border border-[#07543E]/30 bg-[#FAF7F0] hover:bg-white text-[#07543E] text-xs sm:text-sm font-bold uppercase tracking-[0.14em] transition-colors cursor-pointer"
+              >
+                <Camera className="w-4 h-4 text-[#C5A04A]" />
+                <span>EXPLORE THE GALLERY</span>
+              </button>
+            </div>
+          )}
+
           <div className="mt-6 h-[1px] w-24 mx-auto bg-gradient-to-r from-transparent via-[#C5A04A] to-transparent" />
         </div>
 
         {/* PART 1: WEDDING HIGHLIGHTS (Admin-Curated Picture Slideshow) */}
-        {enabledSlides.length > 0 && (
-          <GallerySlideshow
-            slides={enabledSlides}
-            autoplay={slideshowAutoplay}
-            intervalMs={slideshowIntervalMs}
-            coupleNames={coupleNames}
-          />
-        )}
+        <div id="gallery-collection" className="scroll-mt-24">
+          {enabledSlides.length > 0 && (
+            <GallerySlideshow
+              slides={enabledSlides}
+              autoplay={slideshowAutoplay}
+              intervalMs={slideshowIntervalMs}
+              coupleNames={coupleNames}
+            />
+          )}
+        </div>
 
         {/* PART 2: CAPTURED BY YOU (Preserved Guest Photo & Video Upload + Gallery) */}
         {(isGuestUploadsVisible || (galleryPublicEnabled && approvedItems.length > 0)) ? (
-        <div className={enabledSlides.length > 0 ? 'pt-10 border-t border-[#07543E]/12' : ''}>
+        <div
+          id="gallery-upload"
+          className={`scroll-mt-24 ${enabledSlides.length > 0 ? 'pt-10 border-t border-[#07543E]/12' : ''}`}
+        >
           <div className="text-center max-w-xl mx-auto mb-8">
             <p
               data-typo="label"
@@ -412,8 +525,13 @@ export const GallerySection: React.FC<GallerySectionProps> = ({
               data-typo="subheading"
               className="font-serif text-2xl sm:text-4xl font-semibold text-[#07543E]"
             >
-              Captured by You
+              {isPostEventMode ? 'Share Your Captured Moments' : 'Captured by You'}
             </h3>
+            {isPostEventMode && isGuestUploadsVisible && (
+              <p className="mt-3 text-sm sm:text-base text-[#262820]/80 leading-relaxed">
+                {DEFAULT_POST_EVENT_GALLERY_REMINDER}
+              </p>
+            )}
           </div>
 
           {isGuestUploadsVisible && statusError && (
@@ -423,7 +541,7 @@ export const GallerySection: React.FC<GallerySectionProps> = ({
             </div>
           )}
 
-        {/* BEFORE THE WEDDING DAY: Server-Enforced Locked Upload Card + Gallery Unlock Countdown */}
+        {/* BEFORE SCHEDULED UNLOCK: Server-Enforced Locked Upload Card + Gallery Unlock Countdown */}
         {!isGuestUploadsVisible ? null : !isServerUnlocked ? (
           <div className="max-w-2xl mx-auto p-5 min-[360px]:p-6 sm:p-10 rounded-xl bg-[#FAF7F0] border border-[#C5A04A]/40 text-center space-y-6">
             <div className="w-12 h-12 mx-auto rounded-full bg-[#07543E]/10 text-[#07543E] flex items-center justify-center">
@@ -432,14 +550,14 @@ export const GallerySection: React.FC<GallerySectionProps> = ({
 
             <div>
               <p className="text-xs sm:text-sm uppercase tracking-[0.18em] text-[#737746] font-semibold mb-1.5">
-                Uploads Open At Midnight (00:00 WAT)
+                Guest Uploads Open In West Africa Time (WAT)
               </p>
               <h3 className="font-serif text-2xl sm:text-3xl font-semibold text-[#07543E]">
-                Saturday, 12 December 2026
+                {effectiveUnlockFormattedWat}
               </h3>
             </div>
 
-            {/* Separate Gallery Midnight Countdown */}
+            {/* Separate Gallery Unlock Countdown */}
             <div
               aria-label="Countdown until guest photo uploads open"
               className="grid grid-cols-4 gap-2 sm:gap-7 px-3.5 sm:px-6 py-4 rounded-xl bg-[#073B2B] text-[#FAF7F0] w-full max-w-md mx-auto"
@@ -468,7 +586,7 @@ export const GallerySection: React.FC<GallerySectionProps> = ({
                 <Film className="w-5 h-5" />
               </div>
               <p className="text-sm sm:text-base font-medium text-[#262820]/80 leading-relaxed">
-                Guest photo &amp; video uploads are locked until 12 December 2026 (00:00 Africa/Lagos)
+                Guest photo &amp; video uploads are locked until {effectiveUnlockFormattedWat}
               </p>
               <p className="text-xs sm:text-sm text-[#262820]/65 flex flex-wrap items-center justify-center gap-1.5">
                 <Clock className="w-4 h-4 shrink-0" />
@@ -479,19 +597,40 @@ export const GallerySection: React.FC<GallerySectionProps> = ({
             </div>
           </div>
         ) : (
-          /* ON & AFTER WEDDING DAY: Active Multi-File Uploader */
+          /* ON & AFTER SCHEDULED UNLOCK (OR ADMIN SAFE PREVIEW): Active Multi-File Uploader */
           <form
             onSubmit={handleUploadSubmit}
             noValidate
             className="max-w-2xl mx-auto p-5 min-[360px]:p-6 sm:p-9 rounded-xl bg-[#FAF7F0] border border-[#07543E]/20 space-y-5"
           >
+            {isSafeAdminUploadPreview && !(serverStatus?.isUnlocked && countdown.unlocked) && (
+              <div
+                role="status"
+                className="p-3.5 rounded-xl bg-[#073B2B] text-[#FAF7F0] border border-[#C5A04A]/50 text-xs sm:text-sm flex items-start gap-2.5 leading-relaxed"
+              >
+                <ShieldCheck className="w-4 h-4 text-[#F3E5AB] shrink-0 mt-0.5" />
+                <span>
+                  <strong className="text-[#F3E5AB]">Admin Safe Upload Test Mode:</strong> Guest uploads remain locked for public visitors until {effectiveUnlockFormattedWat}. Any test files you submit here enter the <strong>Pending Moderation</strong> queue and will not auto-publish.
+                </span>
+              </div>
+            )}
+
             <div className="flex items-center justify-between gap-3 border-b border-[#07543E]/10 pb-4">
               <div>
-                <p className="text-xs sm:text-sm uppercase tracking-[0.16em] text-[#07543E] font-semibold">
-                  Gallery Open Now
+                <p className="text-xs sm:text-sm uppercase tracking-[0.16em] text-[#07543E] font-semibold flex items-center gap-1.5">
+                  <Sparkles className="w-3.5 h-3.5 text-[#C5A04A]" />
+                  <span>
+                    {isPostEventMode
+                      ? 'Uploads Open · Keep Sharing Memories'
+                      : isEarlyCelebrationMode
+                      ? 'Early Access Open Now'
+                      : 'Gallery Open Now'}
+                  </span>
                 </p>
                 <h3 className="font-serif text-2xl sm:text-3xl font-semibold text-[#07543E]">
-                  Share Your Photos &amp; Videos
+                  {isPostEventMode
+                    ? 'Upload Your Wedding Moments'
+                    : 'Share Your Photos & Videos'}
                 </h3>
               </div>
               <Upload className="w-5 h-5 text-[#C5A04A] shrink-0" />

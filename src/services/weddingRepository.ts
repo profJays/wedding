@@ -31,6 +31,10 @@ import {
   normalizeVisibilitySettings
 } from '../utils/visibilitySettings';
 import {
+  parseWatDateTimeToEpochMs,
+  sanitizeCelebrationModeSettings
+} from '../utils/celebrationModes';
+import {
   SiteContentData,
   SectionImagesMap,
   VisibilitySettingsData,
@@ -172,6 +176,12 @@ export function subscribeSiteContent(
             : DEFAULT_SITE_CONTENT.giftingAccountNumber,
         sectionTypography: sanitizeSectionTypographyMap(raw.sectionTypography),
         sectionImages: sanitizeSectionImagesMap(raw.sectionImages),
+        celebrationModes: sanitizeCelebrationModeSettings(
+          raw.sectionTypography && typeof raw.sectionTypography === 'object'
+            ? (raw.sectionTypography as Record<string, unknown>)._celebrationModes
+            : undefined,
+          typeof raw.galleryUnlockISO === 'string' ? raw.galleryUnlockISO : undefined
+        ),
         slideshowAutoplay:
           typeof raw.slideshowAutoplay === 'boolean'
             ? raw.slideshowAutoplay
@@ -414,7 +424,21 @@ export async function saveSiteContent(content: SiteContentData): Promise<void> {
     .filter((p) => typeof p === 'string' && p.trim().length > 0)
     .slice(0, 20);
 
-  const unlockMs = new Date(content.galleryUnlockISO).getTime();
+  const sanitizedCelebrationModes = sanitizeCelebrationModeSettings(
+    content.celebrationModes,
+    content.galleryUnlockISO
+  );
+  const effectiveGalleryUnlockISO = (
+    content.celebrationModes?.earlyCelebrationUnlockISO ||
+    content.galleryUnlockISO ||
+    DEFAULT_SITE_CONTENT.galleryUnlockISO
+  )
+    .trim()
+    .slice(0, 40);
+  const unlockMs = parseWatDateTimeToEpochMs(
+    effectiveGalleryUnlockISO,
+    DEFAULT_SITE_CONTENT.galleryUnlockEpochMs
+  );
   const payload = {
     coupleNames: ((content.coupleNames || '').trim() || DEFAULT_SITE_CONTENT.coupleNames).slice(0, 100),
     brideName: ((content.brideName || '').trim() || DEFAULT_SITE_CONTENT.brideName).slice(0, 50),
@@ -422,7 +446,7 @@ export async function saveSiteContent(content: SiteContentData): Promise<void> {
     hashtag: ((content.hashtag || '').trim() || DEFAULT_SITE_CONTENT.hashtag).slice(0, 40),
     weddingDateDisplay: (content.weddingDateDisplay || '').trim().slice(0, 80),
     ceremonyTargetISO: (content.ceremonyTargetISO || '').trim().slice(0, 40),
-    galleryUnlockISO: (content.galleryUnlockISO || '').trim().slice(0, 40),
+    galleryUnlockISO: effectiveGalleryUnlockISO,
     galleryUnlockEpochMs: Number.isFinite(unlockMs) && unlockMs > 0
       ? Math.trunc(unlockMs)
       : DEFAULT_SITE_CONTENT.galleryUnlockEpochMs,
@@ -485,7 +509,10 @@ export async function saveSiteContent(content: SiteContentData): Promise<void> {
       DEFAULT_SITE_CONTENT.giftingAccountNumber ||
       '8065013009'
     ).slice(0, 60),
-    sectionTypography: sanitizeSectionTypographyMap(content.sectionTypography),
+    sectionTypography: {
+      ...sanitizeSectionTypographyMap(content.sectionTypography),
+      _celebrationModes: sanitizedCelebrationModes
+    },
     sectionImages: sanitizeSectionImagesMap(content.sectionImages),
     slideshowAutoplay: content.slideshowAutoplay !== false,
     slideshowIntervalMs: Math.max(

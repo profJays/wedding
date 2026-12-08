@@ -1,4 +1,9 @@
 import { SiteContentData } from '../types';
+import {
+  DEFAULT_CELEBRATION_MODE_SETTINGS,
+  DEFAULT_EARLY_CELEBRATION_UNLOCK_EPOCH_MS,
+  DEFAULT_EARLY_CELEBRATION_UNLOCK_ISO
+} from '../utils/celebrationModes';
 
 export const WEDDING_PHOTOS = {
   hero: {
@@ -20,7 +25,7 @@ export const WEDDING_PHOTOS = {
 };
 
 export const AUTHORITATIVE_GALLERY_LOCK_MESSAGE =
-  'Help us relive our special day through your eyes. Our guest photo gallery will open on 12 December 2026. Come back on the wedding day to share your favourite moments with us!';
+  'Help us relive our special day through your eyes. Our guest photo gallery opens on Friday, 11 December 2026 at 12:00 PM WAT so you can start sharing your favourite moments with us!';
 
 export const AUTHORITATIVE_QA_INTRO =
   "If you've got any questions, have a look at our Q & A section first!";
@@ -32,8 +37,9 @@ export const DEFAULT_SITE_CONTENT: SiteContentData = {
   hashtag: '#mjay2026',
   weddingDateDisplay: 'Saturday, 12 December 2026',
   ceremonyTargetISO: '2026-12-12T10:00:00+01:00',
-  galleryUnlockISO: '2026-12-12T00:00:00+01:00',
-  galleryUnlockEpochMs: 1797030000000,
+  galleryUnlockISO: DEFAULT_EARLY_CELEBRATION_UNLOCK_ISO,
+  galleryUnlockEpochMs: DEFAULT_EARLY_CELEBRATION_UNLOCK_EPOCH_MS,
+  celebrationModes: DEFAULT_CELEBRATION_MODE_SETTINGS,
   mainVenue: 'Ivana Events and Amusement Center, Abuja-Keffi Road, Abuja, Nigeria, Nasarawa',
   heroImageUrl: WEDDING_PHOTOS.hero.src,
   contactName: 'Victoria',

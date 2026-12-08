@@ -174,7 +174,30 @@ export interface SongSuggestion {
   updatedAt: Date | null;
 }
 
-export type WebsiteImageSlotId = 'hero' | 'story' | 'schedule' | 'puzzle' | 'qa';
+export type WebsiteImageSlotId =
+  | 'hero'
+  | 'thankyou'
+  | 'story'
+  | 'schedule'
+  | 'puzzle'
+  | 'qa';
+
+export type CelebrationModeId =
+  | 'countdown'
+  | 'early_celebration'
+  | 'wedding_day_pre_ceremony'
+  | 'wedding_day_ceremony'
+  | 'thank_you';
+
+export type CelebrationPreviewMode = 'live' | CelebrationModeId;
+
+export interface CelebrationModeSettings {
+  autoTransitionsEnabled: boolean;
+  earlyCelebrationUnlockISO: string;
+  eveningTransitionISO: string;
+  thankYouHeading: string;
+  thankYouMessage: string;
+}
 
 export type ImageFitMode = 'cover' | 'contain';
 
@@ -241,6 +264,7 @@ export interface SiteContentData {
   giftingAccountNumber?: string;
   sectionTypography?: SectionTypographyMap;
   sectionImages?: SectionImagesMap;
+  celebrationModes?: CelebrationModeSettings;
   slideshowAutoplay?: boolean;
   slideshowIntervalMs?: number;
   slideshowItems?: SlideshowSlideItem[];

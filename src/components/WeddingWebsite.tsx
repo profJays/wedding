@@ -11,7 +11,9 @@ import {
   Navigation,
   Palette,
   Heart,
-  Download
+  Download,
+  Upload,
+  Camera
 } from 'lucide-react';
 import {
   AUTHORITATIVE_QA_INTRO,
@@ -19,6 +21,15 @@ import {
 } from '../data/weddingSite';
 import { MusicTrack, SiteContentData, VisibilitySettingsData } from '../types';
 import { DEFAULT_VISIBILITY_SETTINGS } from '../utils/visibilitySettings';
+import {
+  DEFAULT_EARLY_CELEBRATION_HEADING,
+  DEFAULT_EARLY_CELEBRATION_MESSAGE,
+  DEFAULT_WEDDING_DAY_CELEBRATING_LINE,
+  DEFAULT_WEDDING_DAY_HEADING,
+  DEFAULT_WEDDING_DAY_MESSAGE,
+  ResolvedCelebrationState,
+  resolveCelebrationState
+} from '../utils/celebrationModes';
 import { Crest } from './Crest';
 import { RsvpSection } from './RsvpSection';
 import { GallerySection } from './GallerySection';
@@ -43,6 +54,8 @@ import { useWebsiteSectionEngagement } from '../hooks/useSectionEngagement';
 interface WeddingWebsiteProps {
   siteContent: SiteContentData;
   visibilitySettings?: VisibilitySettingsData;
+  celebrationState?: ResolvedCelebrationState;
+  isAuthorizedAdmin?: boolean;
   guestName: string;
   isChallengePassed: boolean;
   availableSongs: MusicTrack[];
@@ -53,30 +66,6 @@ interface WeddingWebsiteProps {
   onGoInvitation: () => void;
   onGoChallenge: () => void;
   onOpenDressCode: () => void;
-}
-
-interface CountdownTime {
-  days: number;
-  hours: number;
-  minutes: number;
-  seconds: number;
-  isPast: boolean;
-}
-
-function getCountdown(targetIso: string): CountdownTime {
-  const targetMs = new Date(targetIso).getTime();
-  if (Number.isNaN(targetMs)) {
-    return { days: 0, hours: 0, minutes: 0, seconds: 0, isPast: true };
-  }
-  const diff = targetMs - Date.now();
-  if (diff <= 0) {
-    return { days: 0, hours: 0, minutes: 0, seconds: 0, isPast: true };
-  }
-  const days = Math.floor(diff / (1000 * 60 * 60 * 24));
-  const hours = Math.floor((diff / (1000 * 60 * 60)) % 24);
-  const minutes = Math.floor((diff / (1000 * 60)) % 60);
-  const seconds = Math.floor((diff / 1000) % 60);
-  return { days, hours, minutes, seconds, isPast: false };
 }
 
 interface EditorialPhotoProps {
@@ -128,6 +117,8 @@ const EditorialPhoto: React.FC<EditorialPhotoProps> = ({
 export const WeddingWebsite: React.FC<WeddingWebsiteProps> = ({
   siteContent,
   visibilitySettings = DEFAULT_VISIBILITY_SETTINGS,
+  celebrationState,
+  isAuthorizedAdmin = false,
   guestName,
   isChallengePassed,
   availableSongs,
@@ -137,6 +128,24 @@ export const WeddingWebsite: React.FC<WeddingWebsiteProps> = ({
   onGoChallenge,
   onOpenDressCode
 }) => {
+  const activeCelebration = useMemo(
+    () =>
+      celebrationState ??
+      resolveCelebrationState({
+        nowMs: Date.now(),
+        siteContent
+      }),
+    [celebrationState, siteContent]
+  );
+
+  const celebrationMode = activeCelebration.mode;
+  const isEarlyCelebration = celebrationMode === 'early_celebration';
+  const isWeddingDayPreCeremony = celebrationMode === 'wedding_day_pre_ceremony';
+  const isWeddingDayCeremony = celebrationMode === 'wedding_day_ceremony';
+  const isWeddingDay = isWeddingDayPreCeremony || isWeddingDayCeremony;
+  const isThankYouMode = celebrationMode === 'thank_you';
+  const galleryElevatedToTop = isThankYouMode || isWeddingDay;
+
   const { experience, sections, interactions } = visibilitySettings;
   const showPuzzleSection = siteContent.puzzleEnabled !== false && experience.photoPuzzle;
   const showGiftingSection = siteContent.giftingEnabled !== false && sections.gifting;
@@ -145,6 +154,8 @@ export const WeddingWebsite: React.FC<WeddingWebsiteProps> = ({
     siteContent.musicEnabled !== false && experience.backgroundMusic;
   const hasAnyVisibleSection = Boolean(
     sections.welcome ||
+      isThankYouMode ||
+      isWeddingDay ||
       sections.ourStory ||
       sections.schedule ||
       showPuzzleSection ||
@@ -155,7 +166,7 @@ export const WeddingWebsite: React.FC<WeddingWebsiteProps> = ({
       showBottomExperienceBand
   );
 
-  const visibilitySignature = `${sections.welcome}-${sections.ourStory}-${sections.schedule}-${showPuzzleSection}-${showGiftingSection}-${sections.qa}-${sections.rsvp}-${sections.gallery}`;
+  const visibilitySignature = `${celebrationMode}-${sections.welcome}-${sections.ourStory}-${sections.schedule}-${showPuzzleSection}-${showGiftingSection}-${sections.qa}-${sections.rsvp}-${sections.gallery}`;
   useWebsiteSectionEngagement(hasAnyVisibleSection, visibilitySignature);
 
   const welcomeTypoProps = getSectionTypographyProps('welcome', siteContent.sectionTypography?.welcome);
@@ -164,14 +175,18 @@ export const WeddingWebsite: React.FC<WeddingWebsiteProps> = ({
   const faqTypoProps = getSectionTypographyProps('faq', siteContent.sectionTypography?.faq);
 
   const heroImage = resolveWebsiteImageSlot(siteContent, 'hero');
+  const thankYouImage = resolveWebsiteImageSlot(siteContent, 'thankyou');
   const storyImage = resolveWebsiteImageSlot(siteContent, 'story');
   const scheduleImage = resolveWebsiteImageSlot(siteContent, 'schedule');
   const puzzleImage = resolveWebsiteImageSlot(siteContent, 'puzzle');
   const qaImage = resolveWebsiteImageSlot(siteContent, 'qa');
 
-  const [countdown, setCountdown] = useState<CountdownTime>(() =>
-    getCountdown(siteContent.ceremonyTargetISO)
+  const countdown = activeCelebration.ceremonyCountdown;
+  const weddingDayEvents = useMemo(
+    () => siteContent.scheduleEvents.filter((ev) => ev.dayKey === 'dec-12'),
+    [siteContent.scheduleEvents]
   );
+
   const [scheduleFilter, setScheduleFilter] = useState<'all' | 'dec-11' | 'dec-12'>('all');
   const [faqQuery, setFaqQuery] = useState('');
   const [openFaqIds, setOpenFaqIds] = useState<Record<string, boolean>>({
@@ -184,14 +199,6 @@ export const WeddingWebsite: React.FC<WeddingWebsiteProps> = ({
   });
   const [openCalendarMenuId, setOpenCalendarMenuId] = useState<string | null>(null);
   const calendarContainerRef = useRef<HTMLDivElement | null>(null);
-
-  useEffect(() => {
-    setCountdown(getCountdown(siteContent.ceremonyTargetISO));
-    const timer = window.setInterval(() => {
-      setCountdown(getCountdown(siteContent.ceremonyTargetISO));
-    }, 1000);
-    return () => window.clearInterval(timer);
-  }, [siteContent.ceremonyTargetISO]);
 
   useEffect(() => {
     if (!openCalendarMenuId) return;
@@ -259,6 +266,26 @@ export const WeddingWebsite: React.FC<WeddingWebsiteProps> = ({
     }
   };
 
+  const renderGallerySection = () => {
+    if (!sections.gallery) return null;
+    return (
+      <GallerySection
+        galleryPublicEnabled={siteContent.galleryPublicEnabled}
+        galleryUnlockISO={siteContent.galleryUnlockISO}
+        guestUploadsEnabled={interactions.guestUploads}
+        coupleNames={siteContent.coupleNames}
+        slideshowItems={siteContent.slideshowItems}
+        slideshowAutoplay={siteContent.slideshowAutoplay}
+        slideshowIntervalMs={siteContent.slideshowIntervalMs}
+        typography={siteContent.sectionTypography?.gallery}
+        celebrationMode={celebrationMode}
+        isAdminPreview={activeCelebration.isPreview}
+        isAuthorizedAdmin={isAuthorizedAdmin}
+        earlyUnlockMs={activeCelebration.boundaries.earlyUnlockMs}
+      />
+    );
+  };
+
   return (
     <div id="top" className="w-full bg-[#FAF7F0] text-[#262820]">
       {!hasAnyVisibleSection && (
@@ -278,218 +305,605 @@ export const WeddingWebsite: React.FC<WeddingWebsiteProps> = ({
       )}
 
       {/* ====================================================================
-          1. HERO SECTION (Face-Protected Editorial Portrait & Lower Scrim)
-          - Mobile & Tablet (< lg): Clean unobstructed couple photograph above
-            a seamless emerald editorial band so faces are never covered.
-          - Desktop (lg+): Full-bleed portrait with a light, bottom-concentrated
-            emerald gradient and compact lower horizontal editorial strip leaving
-            the upper portrait zone completely clear.
+          MODE 5: THANK-YOU & WEDDING MEMORIES MODE (Sat 12 Dec, 6:00 PM WAT+)
+          - Main Hero becomes Thank-You Hero with couple photo, 12.12.2026,
+            editable heading & message, and direct Gallery + Upload CTAs.
+          - Wedding Gallery renders immediately below the Thank-You section.
       ==================================================================== */}
-      {sections.welcome && (
-      <>
-      <section className="relative w-full overflow-hidden bg-[#073B2B] lg:min-h-[max(600px,min(84vh,780px))] xl:min-h-[max(620px,min(86vh,860px))] lg:flex lg:flex-col lg:justify-end">
-        {/* Photograph Stage: standalone unobstructed portrait frame on mobile & tablet, full-bleed backdrop on lg+ */}
-        <div className="relative w-full aspect-[4/3] sm:aspect-[16/10] md:aspect-[16/9] lg:aspect-auto lg:absolute lg:inset-0 overflow-hidden bg-[#073B2B]">
-          <img
-            src={heroImage.fileUrl}
-            alt={heroImage.altText || WEDDING_PHOTOS.hero.alt}
-            referrerPolicy="no-referrer"
-            className={`w-full h-full ${getImageFitClass(heroImage.fitMode)} ${getHeroResponsiveObjectPositionClass(heroImage.focalPosition)}`}
-          />
+      {isThankYouMode ? (
+        <>
+          <section className="relative w-full overflow-hidden bg-[#073B2B] lg:min-h-[max(600px,min(84vh,780px))] xl:min-h-[max(620px,min(86vh,860px))] lg:flex lg:flex-col lg:justify-end">
+            <div className="relative w-full aspect-[4/3] sm:aspect-[16/10] md:aspect-[16/9] lg:aspect-auto lg:absolute lg:inset-0 overflow-hidden bg-[#073B2B]">
+              <img
+                src={thankYouImage.fileUrl}
+                alt={thankYouImage.altText || WEDDING_PHOTOS.hero.alt}
+                referrerPolicy="no-referrer"
+                className={`w-full h-full ${getImageFitClass(thankYouImage.fitMode)} ${getHeroResponsiveObjectPositionClass(thankYouImage.focalPosition)}`}
+              />
 
-          {/* Mobile & Tablet: subtle bottom-edge transition only (top ~73% completely clear & natural) */}
-          <div
-            aria-hidden="true"
-            className="absolute inset-x-0 bottom-0 h-20 sm:h-24 lg:hidden pointer-events-none"
-            style={{
-              background:
-                'linear-gradient(to top, #073B2B 0%, rgba(7, 59, 43, 0.56) 42%, rgba(7, 59, 43, 0) 100%)'
-            }}
-          />
+              <div
+                aria-hidden="true"
+                className="absolute inset-x-0 bottom-0 h-20 sm:h-24 lg:hidden pointer-events-none"
+                style={{
+                  background:
+                    'linear-gradient(to top, #073B2B 0%, rgba(7, 59, 43, 0.56) 42%, rgba(7, 59, 43, 0) 100%)'
+                }}
+              />
 
-          {/* Desktop: gentle emerald gradient concentrated strictly in the lower editorial area */}
-          <div
-            aria-hidden="true"
-            className="hidden lg:block absolute inset-0 pointer-events-none"
-            style={{
-              background: getHeroOverlayGradient(heroImage.overlayIntensity)
-            }}
-          />
-        </div>
+              <div
+                aria-hidden="true"
+                className="hidden lg:block absolute inset-0 pointer-events-none"
+                style={{
+                  background: getHeroOverlayGradient(thankYouImage.overlayIntensity)
+                }}
+              />
+            </div>
 
-        {/* Unobstructed upper portrait breathing space on lg+ so content stays anchored to the bottom */}
-        <div aria-hidden="true" className="hidden lg:block lg:min-h-[52vh] xl:min-h-[55vh] shrink-0" />
+            <div aria-hidden="true" className="hidden lg:block lg:min-h-[48vh] xl:min-h-[52vh] shrink-0" />
 
-        {/* Editorial Content Band */}
-        <div className="relative z-10 w-full bg-[#073B2B] lg:bg-transparent">
-          <div className="w-full max-w-6xl mx-auto px-4 sm:px-6 md:px-8 pt-3 pb-8 sm:pt-4 sm:pb-10 md:pt-5 md:pb-11 lg:pt-6 lg:pb-8 xl:pb-10 text-center lg:text-left text-[#FAF7F0]">
-            {/* Delicate editorial gold rule on mobile & tablet */}
-            <div
-              aria-hidden="true"
-              className="lg:hidden h-[1px] w-16 mx-auto bg-gradient-to-r from-transparent via-[#C5A04A]/70 to-transparent mb-4"
-            />
+            <div className="relative z-10 w-full bg-[#073B2B] lg:bg-transparent">
+              <div className="w-full max-w-6xl mx-auto px-4 sm:px-6 md:px-8 pt-3 pb-8 sm:pt-4 sm:pb-10 md:pt-5 md:pb-11 lg:pt-6 lg:pb-9 xl:pb-11 text-center lg:text-left text-[#FAF7F0]">
+                <div
+                  aria-hidden="true"
+                  className="lg:hidden h-[1px] w-16 mx-auto bg-gradient-to-r from-transparent via-[#C5A04A]/70 to-transparent mb-4"
+                />
 
-            <div className="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-5 sm:gap-6 lg:gap-6 xl:gap-10">
-              {/* Identity Block: Date · Location · Hashtag, Couple Names & Venue */}
-              <div className="min-w-0 lg:max-w-[46%] xl:max-w-[50%]">
-                <p className="font-sans text-[11px] sm:text-xs tracking-[0.15em] sm:tracking-[0.22em] uppercase text-[#F3E5AB] mb-2 sm:mb-2.5 flex flex-wrap items-center justify-center lg:justify-start gap-x-2 gap-y-1 [text-shadow:0_1px_10px_rgba(4,28,20,0.45)]">
-                  <span>{siteContent.weddingDateDisplay}</span>
-                  <span className="text-[#C5A04A]" aria-hidden="true">·</span>
-                  <span>Abuja, Nigeria</span>
-                  <span className="text-[#C5A04A]" aria-hidden="true">·</span>
-                  <span className="lowercase font-mono tracking-widest">{siteContent.hashtag}</span>
-                </p>
+                <div className="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-6 lg:gap-8">
+                  <div className="min-w-0 lg:max-w-[58%]">
+                    <p className="font-sans text-xs sm:text-sm tracking-[0.2em] uppercase text-[#F3E5AB] mb-2.5 flex flex-wrap items-center justify-center lg:justify-start gap-x-2.5 gap-y-1 [text-shadow:0_1px_10px_rgba(4,28,20,0.45)]">
+                      <span className="font-semibold tracking-[0.26em]">{activeCelebration.weddingDateShort}</span>
+                      <span className="text-[#C5A04A]" aria-hidden="true">·</span>
+                      <span>{siteContent.coupleNames}</span>
+                      <span className="text-[#C5A04A]" aria-hidden="true">·</span>
+                      <span className="lowercase font-mono tracking-widest">{siteContent.hashtag}</span>
+                    </p>
 
-                <h1 className="font-serif text-[38px] min-[375px]:text-[44px] sm:text-5xl md:text-[54px] lg:text-[52px] xl:text-[64px] font-semibold tracking-wide text-white leading-[1.06] text-balance mb-2 sm:mb-2.5 [text-shadow:0_2px_18px_rgba(4,28,20,0.5)]">
-                  {siteContent.brideName}{' '}
-                  <span className="font-script text-[#E8CA6B] font-normal text-[42px] min-[375px]:text-[48px] sm:text-[54px] md:text-[60px] lg:text-[58px] xl:text-[70px]">
-                    &amp;
-                  </span>{' '}
-                  {siteContent.groomName}
-                </h1>
+                    <h1 className="font-serif text-[32px] min-[375px]:text-[38px] sm:text-5xl lg:text-[50px] xl:text-[58px] font-semibold tracking-wide text-white leading-[1.08] text-balance mb-3 [text-shadow:0_2px_18px_rgba(4,28,20,0.55)]">
+                      {activeCelebration.thankYouHeading}
+                    </h1>
 
-                <p className="font-serif italic text-[15px] sm:text-base md:text-lg text-[#FAF7F0]/92 max-w-xl mx-auto lg:mx-0 break-words leading-snug [text-shadow:0_1px_12px_rgba(4,28,20,0.45)]">
-                  {siteContent.mainVenue}
-                </p>
-              </div>
-
-              {/* Ceremony Countdown & Action Controls */}
-              <div className="w-full max-w-md mx-auto lg:mx-0 lg:w-auto lg:max-w-none flex flex-col items-center lg:items-end gap-3.5 sm:gap-4 shrink-0">
-                {/* Hero Ceremony Countdown (Targets 12 Dec 2026 10:00 AM Africa/Lagos) */}
-                {countdown.isPast ? (
-                  <div className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#073B2B]/75 backdrop-blur-md border border-[#C5A04A]/45 text-[#F3E5AB] font-serif italic text-base sm:text-lg">
-                    <Sparkles className="w-4 h-4 text-[#C5A04A] shrink-0" />
-                    <span>Today we celebrate {siteContent.coupleNames} forever!</span>
+                    <p className="font-serif italic text-base sm:text-lg text-[#FAF7F0]/92 max-w-2xl mx-auto lg:mx-0 leading-relaxed [text-shadow:0_1px_12px_rgba(4,28,20,0.45)]">
+                      {activeCelebration.thankYouParagraphs[0]}
+                    </p>
                   </div>
-                ) : (
-                  <div
-                    aria-label="Countdown to the wedding ceremony"
-                    className="grid grid-cols-4 gap-1.5 sm:gap-5 px-3 sm:px-6 py-3 rounded-xl bg-[#073B2B]/72 backdrop-blur-md border border-[#C5A04A]/38 w-full lg:w-auto lg:min-w-[336px]"
-                  >
-                    {[
-                      { label: 'Days', value: countdown.days },
-                      { label: 'Hours', value: countdown.hours },
-                      { label: 'Minutes', value: countdown.minutes },
-                      { label: 'Seconds', value: countdown.seconds }
-                    ].map((unit) => (
-                      <div key={unit.label} className="text-center min-w-0">
-                        <div className="font-serif text-xl sm:text-2xl font-semibold text-[#F3E5AB] tabular-nums leading-none">
-                          {String(unit.value).padStart(2, '0')}
-                        </div>
-                        <div className="mt-1 text-[10px] sm:text-[11px] uppercase tracking-[0.06em] sm:tracking-[0.14em] text-[#FAF7F0]/85 truncate">
-                          {unit.label}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
 
-                {/* Hero Action Controls */}
-                {(sections.rsvp || experience.challenge || experience.digitalInvitation) && (
-                  <div className="w-full lg:w-auto flex flex-col sm:flex-row items-stretch sm:items-center justify-center lg:justify-end gap-2.5 sm:gap-2.5 xl:gap-3">
-                    {sections.rsvp && (
+                  <div className="w-full max-w-md mx-auto lg:mx-0 lg:w-auto flex flex-col sm:flex-row lg:flex-col xl:flex-row items-stretch sm:items-center justify-center lg:justify-end gap-3 shrink-0">
+                    {sections.gallery && (
                       <button
                         type="button"
-                        onClick={() => scrollToSection('rsvp')}
-                        className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 xl:px-6 py-2.5 min-h-[44px] rounded-xl bg-[#C5A04A] hover:bg-[#D4B05B] text-[#073B2B] text-xs sm:text-[13px] font-bold uppercase tracking-[0.15em] transition-colors shadow-md cursor-pointer whitespace-nowrap shrink-0"
+                        onClick={() => scrollToSection('gallery')}
+                        className="inline-flex items-center justify-center gap-2 px-5 xl:px-6 py-3 min-h-[48px] rounded-xl bg-[#C5A04A] hover:bg-[#D4B05B] text-[#073B2B] text-xs sm:text-[13px] font-bold uppercase tracking-[0.14em] transition-colors shadow-md cursor-pointer whitespace-nowrap"
                       >
-                        <span>RSVP Now</span>
+                        <Camera className="w-4 h-4 shrink-0" />
+                        <span>Relive Our Wedding Moments</span>
                       </button>
                     )}
 
-                    {(experience.challenge || experience.digitalInvitation) && (
-                      <div className="flex flex-wrap sm:flex-nowrap items-center justify-center gap-2 sm:gap-2.5 xl:gap-3 min-w-0">
-                        {experience.challenge && (
-                          <button
-                            type="button"
-                            onClick={onGoChallenge}
-                            className="flex-1 sm:flex-initial min-w-0 max-w-full sm:max-w-[235px] inline-flex items-center justify-center gap-1.5 px-4 xl:px-5 py-2.5 min-h-[44px] rounded-xl bg-[#07543E]/85 hover:bg-[#07543E] text-white border border-[#C5A04A]/50 text-xs sm:text-[13px] font-semibold uppercase tracking-[0.11em] backdrop-blur-xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                          >
-                            <Sparkles className="w-3.5 h-3.5 text-[#F3E5AB] shrink-0" />
-                            <span className="truncate">
-                              {isChallengePassed
-                                ? `View Pass (${guestName.trim() || 'Cleared'})`
-                                : `${siteContent.hashtag} Challenge`}
-                            </span>
-                          </button>
-                        )}
+                    {sections.gallery && interactions.guestUploads && (
+                      <button
+                        type="button"
+                        onClick={() => scrollToSection('gallery-upload')}
+                        className="inline-flex items-center justify-center gap-2 px-5 xl:px-6 py-3 min-h-[48px] rounded-xl bg-[#07543E]/90 hover:bg-[#07543E] text-white border border-[#C5A04A]/55 text-xs sm:text-[13px] font-semibold uppercase tracking-[0.12em] backdrop-blur-xs transition-colors cursor-pointer whitespace-nowrap"
+                      >
+                        <Upload className="w-4 h-4 text-[#F3E5AB] shrink-0" />
+                        <span>Share Your Captured Moments</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
 
-                        {experience.digitalInvitation && (
+          {/* Thank-You Editorial Note Band */}
+          <section
+            id="welcome"
+            {...welcomeTypoProps}
+            className="scroll-mt-20 py-14 sm:py-20 px-4 sm:px-6 border-b border-[#07543E]/10 bg-[#FAF7F0]"
+          >
+            <div className="max-w-2xl mx-auto text-center">
+              <div className="flex justify-center mb-5">
+                <Crest size="md" />
+              </div>
+
+              <p
+                data-typo="label"
+                className="text-xs sm:text-sm uppercase tracking-[0.24em] text-[#737746] font-semibold mb-3"
+              >
+                {activeCelebration.weddingDateShort} · With All Our Gratitude · {siteContent.hashtag}
+              </p>
+
+              <h2
+                data-typo="heading"
+                className="font-serif text-[30px] sm:text-4xl lg:text-[46px] font-semibold text-[#07543E] text-balance leading-tight mb-7"
+              >
+                {activeCelebration.thankYouHeading}
+              </h2>
+
+              <div className="h-[1px] w-24 mx-auto bg-gradient-to-r from-transparent via-[#C5A04A] to-transparent mb-7" />
+
+              <div className="space-y-5 text-left sm:text-center text-base sm:text-lg text-[#262820]/85 leading-[1.78] sm:leading-loose font-serif">
+                {activeCelebration.thankYouParagraphs.map((para, idx) => (
+                  <p key={idx} data-typo="body">
+                    {para}
+                  </p>
+                ))}
+              </div>
+
+              <p
+                data-typo="caption"
+                className="mt-8 font-serif italic text-xl sm:text-2xl text-[#07543E]"
+              >
+                With all our love, {siteContent.coupleNames}
+              </p>
+
+              <div className="mt-9 h-[1px] w-24 mx-auto bg-gradient-to-r from-transparent via-[#C5A04A] to-transparent" />
+            </div>
+          </section>
+
+          {/* Wedding Gallery Elevated Immediately After Thank-You Section */}
+          {renderGallerySection()}
+        </>
+      ) : isWeddingDay ? (
+        /* ====================================================================
+            MODES 3 & 4: WEDDING DAY MODE (Sat 12 Dec, 00:00 – 17:59 WAT)
+            - Pre-10:00 AM WAT: "IT'S OUR WEDDING DAY!" + subtle ceremony countdown
+            - 10:00 AM+ WAT: replaces countdown with "Today, we're celebrating forever."
+            - Highlights 12.12.2026, warm message, ceremony venues & Gallery uploads.
+        ==================================================================== */
+        <>
+          <section className="relative w-full overflow-hidden bg-[#073B2B] lg:min-h-[max(600px,min(84vh,780px))] xl:min-h-[max(620px,min(86vh,860px))] lg:flex lg:flex-col lg:justify-end">
+            <div className="relative w-full aspect-[4/3] sm:aspect-[16/10] md:aspect-[16/9] lg:aspect-auto lg:absolute lg:inset-0 overflow-hidden bg-[#073B2B]">
+              <img
+                src={heroImage.fileUrl}
+                alt={heroImage.altText || WEDDING_PHOTOS.hero.alt}
+                referrerPolicy="no-referrer"
+                className={`w-full h-full ${getImageFitClass(heroImage.fitMode)} ${getHeroResponsiveObjectPositionClass(heroImage.focalPosition)}`}
+              />
+
+              <div
+                aria-hidden="true"
+                className="absolute inset-x-0 bottom-0 h-20 sm:h-24 lg:hidden pointer-events-none"
+                style={{
+                  background:
+                    'linear-gradient(to top, #073B2B 0%, rgba(7, 59, 43, 0.56) 42%, rgba(7, 59, 43, 0) 100%)'
+                }}
+              />
+
+              <div
+                aria-hidden="true"
+                className="hidden lg:block absolute inset-0 pointer-events-none"
+                style={{
+                  background: getHeroOverlayGradient(heroImage.overlayIntensity)
+                }}
+              />
+            </div>
+
+            <div aria-hidden="true" className="hidden lg:block lg:min-h-[48vh] xl:min-h-[52vh] shrink-0" />
+
+            <div className="relative z-10 w-full bg-[#073B2B] lg:bg-transparent">
+              <div className="w-full max-w-6xl mx-auto px-4 sm:px-6 md:px-8 pt-3 pb-8 sm:pt-4 sm:pb-10 md:pt-5 md:pb-11 lg:pt-6 lg:pb-8 xl:pb-10 text-center lg:text-left text-[#FAF7F0]">
+                <div
+                  aria-hidden="true"
+                  className="lg:hidden h-[1px] w-16 mx-auto bg-gradient-to-r from-transparent via-[#C5A04A]/70 to-transparent mb-4"
+                />
+
+                <div className="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-6 lg:gap-8">
+                  <div className="min-w-0 lg:max-w-[54%]">
+                    <p className="font-sans text-xs sm:text-sm tracking-[0.2em] uppercase text-[#F3E5AB] mb-2 flex flex-wrap items-center justify-center lg:justify-start gap-x-2.5 gap-y-1 [text-shadow:0_1px_10px_rgba(4,28,20,0.45)]">
+                      <span className="font-bold tracking-[0.26em]">{activeCelebration.weddingDateShort}</span>
+                      <span className="text-[#C5A04A]" aria-hidden="true">·</span>
+                      <span>{siteContent.coupleNames}</span>
+                      <span className="text-[#C5A04A]" aria-hidden="true">·</span>
+                      <span className="lowercase font-mono tracking-widest">{siteContent.hashtag}</span>
+                    </p>
+
+                    <h1 className="font-serif text-[34px] min-[375px]:text-[40px] sm:text-5xl lg:text-[52px] xl:text-[60px] font-semibold tracking-wide text-white leading-[1.06] text-balance mb-2.5 [text-shadow:0_2px_18px_rgba(4,28,20,0.55)]">
+                      {DEFAULT_WEDDING_DAY_HEADING}
+                    </h1>
+
+                    <p className="font-serif italic text-base sm:text-lg text-[#FAF7F0]/95 max-w-xl mx-auto lg:mx-0 leading-relaxed [text-shadow:0_1px_12px_rgba(4,28,20,0.45)]">
+                      {DEFAULT_WEDDING_DAY_MESSAGE}
+                    </p>
+                  </div>
+
+                  {/* Wedding Day Status (Compact Pre-10AM Reminder OR 10AM+ Forever Line) + Gallery CTAs */}
+                  <div className="w-full max-w-md mx-auto lg:mx-0 lg:w-auto flex flex-col items-center lg:items-end gap-3.5 shrink-0">
+                    {isWeddingDayPreCeremony && !countdown.isReached ? (
+                      <div
+                        aria-label="Ceremony countdown reminder"
+                        className="inline-flex flex-wrap items-center justify-center gap-x-3 gap-y-1 px-4 py-2 rounded-xl bg-[#073B2B]/78 backdrop-blur-md border border-[#C5A04A]/40 text-xs sm:text-sm text-[#FAF7F0]"
+                      >
+                        <span className="inline-flex items-center gap-1.5 text-[#F3E5AB] font-medium">
+                          <Clock className="w-3.5 h-3.5 text-[#C5A04A]" />
+                          <span>Ceremony at 10:00 AM WAT</span>
+                        </span>
+                        <span className="text-[#C5A04A]/70" aria-hidden="true">·</span>
+                        <span className="font-serif text-base font-semibold text-[#F3E5AB] tabular-nums">
+                          {String(countdown.hours).padStart(2, '0')}h{' '}
+                          {String(countdown.minutes).padStart(2, '0')}m{' '}
+                          {String(countdown.seconds).padStart(2, '0')}s
+                        </span>
+                      </div>
+                    ) : (
+                      <div className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#073B2B]/80 backdrop-blur-md border border-[#C5A04A]/50 text-[#F3E5AB] font-serif italic text-base sm:text-lg">
+                        <Sparkles className="w-4 h-4 text-[#C5A04A] shrink-0" />
+                        <span>{DEFAULT_WEDDING_DAY_CELEBRATING_LINE}</span>
+                      </div>
+                    )}
+
+                    <div className="w-full lg:w-auto flex flex-col sm:flex-row items-stretch sm:items-center justify-center lg:justify-end gap-2.5">
+                      {sections.gallery && interactions.guestUploads && (
+                        <button
+                          type="button"
+                          onClick={() => scrollToSection('gallery-upload')}
+                          className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 xl:px-6 py-3 min-h-[48px] rounded-xl bg-[#C5A04A] hover:bg-[#D4B05B] text-[#073B2B] text-xs sm:text-[13px] font-bold uppercase tracking-[0.13em] transition-colors shadow-md cursor-pointer whitespace-nowrap"
+                        >
+                          <Upload className="w-4 h-4 shrink-0" />
+                          <span>Upload Your Photos &amp; Videos</span>
+                        </button>
+                      )}
+
+                      {sections.gallery && (
+                        <button
+                          type="button"
+                          onClick={() => scrollToSection('gallery')}
+                          className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 py-3 min-h-[48px] rounded-xl bg-[#07543E]/85 hover:bg-[#07543E] text-white border border-[#C5A04A]/50 text-xs sm:text-[13px] font-semibold uppercase tracking-[0.12em] backdrop-blur-xs transition-colors cursor-pointer whitespace-nowrap"
+                        >
+                          <Camera className="w-4 h-4 text-[#F3E5AB] shrink-0" />
+                          <span>View Wedding Gallery</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          {/* Wedding Day Quick Ceremony & Venue Info Band */}
+          <section
+            id="welcome"
+            className="scroll-mt-20 py-12 sm:py-16 px-4 sm:px-6 border-b border-[#07543E]/10 bg-[#FAF7F0]"
+          >
+            <div className="max-w-5xl mx-auto">
+              <div className="text-center max-w-2xl mx-auto mb-8">
+                <div className="flex justify-center mb-4">
+                  <Crest size="md" />
+                </div>
+                <p className="text-xs sm:text-sm uppercase tracking-[0.24em] text-[#737746] font-semibold mb-2">
+                  Saturday, 12 December 2026 · {activeCelebration.weddingDateShort}
+                </p>
+                <h2 className="font-serif text-3xl sm:text-4xl font-semibold text-[#07543E] leading-tight">
+                  Today&apos;s Celebration Guide
+                </h2>
+                <p className="mt-2.5 text-sm sm:text-base text-[#262820]/80 leading-relaxed">
+                  {isWeddingDayCeremony
+                    ? DEFAULT_WEDDING_DAY_CELEBRATING_LINE
+                    : 'We cannot wait to walk down the aisle and celebrate every joyful moment with you today.'}
+                </p>
+              </div>
+
+              {weddingDayEvents.length > 0 && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-5">
+                  {weddingDayEvents.map((ev) => (
+                    <div
+                      key={ev.id}
+                      className="p-5 sm:p-6 rounded-xl bg-[#FFFDF8] border border-[#C5A04A]/35 flex flex-col justify-between gap-3"
+                    >
+                      <div>
+                        <p className="inline-flex items-center gap-1.5 text-xs uppercase tracking-[0.16em] text-[#737746] font-semibold mb-1.5">
+                          <Clock className="w-3.5 h-3.5 text-[#C5A04A]" />
+                          <span>{ev.timeLabel} WAT</span>
+                        </p>
+                        <h3 className="font-serif text-xl sm:text-2xl font-semibold text-[#07543E] leading-snug">
+                          {ev.title}
+                        </h3>
+                        <p className="mt-2 text-sm text-[#262820]/80 flex items-start gap-2 leading-relaxed">
+                          <MapPin className="w-4 h-4 text-[#07543E] shrink-0 mt-0.5" />
+                          <span>{ev.venueName}</span>
+                        </p>
+                      </div>
+                      <div className="pt-2 flex flex-wrap items-center gap-3 text-xs font-semibold uppercase tracking-wider">
+                        <a
+                          href={buildDirectionsUrl(ev.venueQuery)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1.5 text-[#07543E] hover:text-[#C5A04A] transition-colors"
+                        >
+                          <Navigation className="w-3.5 h-3.5" />
+                          <span>Directions</span>
+                        </a>
+                        {sections.schedule && (
                           <button
                             type="button"
-                            onClick={onGoInvitation}
-                            className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 min-h-[44px] text-xs sm:text-[13px] font-medium tracking-[0.1em] uppercase text-[#F3E5AB] hover:text-white underline underline-offset-8 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                            onClick={() => scrollToSection('schedule')}
+                            className="inline-flex items-center gap-1 text-[#737746] hover:text-[#07543E] cursor-pointer"
                           >
-                            <MailOpen className="w-3.5 h-3.5 shrink-0" />
-                            <span>Digital Invite</span>
+                            <Calendar className="w-3.5 h-3.5" />
+                            <span>Full Schedule</span>
                           </button>
                         )}
                       </div>
-                    )}
-                  </div>
-                )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </section>
+
+          {/* Elevated Wedding Day Gallery */}
+          {renderGallerySection()}
+        </>
+      ) : (
+        /* ====================================================================
+            MODES 1 & 2: COUNTDOWN MODE & EARLY CELEBRATION MODE (Fri 12 PM+)
+            - Preserves existing Hero, Countdown (strictly WAT 12 Dec 10:00 AM),
+              and Welcome Letter section.
+            - In Early Celebration Mode (Fri 12 PM+), displays welcoming banner
+              with prominent "Share Your Moments" CTA right below the Hero.
+        ==================================================================== */
+        sections.welcome && (
+        <>
+        <section className="relative w-full overflow-hidden bg-[#073B2B] lg:min-h-[max(600px,min(84vh,780px))] xl:min-h-[max(620px,min(86vh,860px))] lg:flex lg:flex-col lg:justify-end">
+          {/* Photograph Stage: standalone unobstructed portrait frame on mobile & tablet, full-bleed backdrop on lg+ */}
+          <div className="relative w-full aspect-[4/3] sm:aspect-[16/10] md:aspect-[16/9] lg:aspect-auto lg:absolute lg:inset-0 overflow-hidden bg-[#073B2B]">
+            <img
+              src={heroImage.fileUrl}
+              alt={heroImage.altText || WEDDING_PHOTOS.hero.alt}
+              referrerPolicy="no-referrer"
+              className={`w-full h-full ${getImageFitClass(heroImage.fitMode)} ${getHeroResponsiveObjectPositionClass(heroImage.focalPosition)}`}
+            />
+
+            {/* Mobile & Tablet: subtle bottom-edge transition only (top ~73% completely clear & natural) */}
+            <div
+              aria-hidden="true"
+              className="absolute inset-x-0 bottom-0 h-20 sm:h-24 lg:hidden pointer-events-none"
+              style={{
+                background:
+                  'linear-gradient(to top, #073B2B 0%, rgba(7, 59, 43, 0.56) 42%, rgba(7, 59, 43, 0) 100%)'
+              }}
+            />
+
+            {/* Desktop: gentle emerald gradient concentrated strictly in the lower editorial area */}
+            <div
+              aria-hidden="true"
+              className="hidden lg:block absolute inset-0 pointer-events-none"
+              style={{
+                background: getHeroOverlayGradient(heroImage.overlayIntensity)
+              }}
+            />
+          </div>
+
+          {/* Unobstructed upper portrait breathing space on lg+ so content stays anchored to the bottom */}
+          <div aria-hidden="true" className="hidden lg:block lg:min-h-[52vh] xl:min-h-[55vh] shrink-0" />
+
+          {/* Editorial Content Band */}
+          <div className="relative z-10 w-full bg-[#073B2B] lg:bg-transparent">
+            <div className="w-full max-w-6xl mx-auto px-4 sm:px-6 md:px-8 pt-3 pb-8 sm:pt-4 sm:pb-10 md:pt-5 md:pb-11 lg:pt-6 lg:pb-8 xl:pb-10 text-center lg:text-left text-[#FAF7F0]">
+              {/* Delicate editorial gold rule on mobile & tablet */}
+              <div
+                aria-hidden="true"
+                className="lg:hidden h-[1px] w-16 mx-auto bg-gradient-to-r from-transparent via-[#C5A04A]/70 to-transparent mb-4"
+              />
+
+              <div className="flex flex-col lg:flex-row lg:items-end lg:justify-between gap-5 sm:gap-6 lg:gap-6 xl:gap-10">
+                {/* Identity Block: Date · Location · Hashtag, Couple Names & Venue */}
+                <div className="min-w-0 lg:max-w-[46%] xl:max-w-[50%]">
+                  <p className="font-sans text-[11px] sm:text-xs tracking-[0.15em] sm:tracking-[0.22em] uppercase text-[#F3E5AB] mb-2 sm:mb-2.5 flex flex-wrap items-center justify-center lg:justify-start gap-x-2 gap-y-1 [text-shadow:0_1px_10px_rgba(4,28,20,0.45)]">
+                    <span>{siteContent.weddingDateDisplay}</span>
+                    <span className="text-[#C5A04A]" aria-hidden="true">·</span>
+                    <span>Abuja, Nigeria</span>
+                    <span className="text-[#C5A04A]" aria-hidden="true">·</span>
+                    <span className="lowercase font-mono tracking-widest">{siteContent.hashtag}</span>
+                  </p>
+
+                  <h1 className="font-serif text-[38px] min-[375px]:text-[44px] sm:text-5xl md:text-[54px] lg:text-[52px] xl:text-[64px] font-semibold tracking-wide text-white leading-[1.06] text-balance mb-2 sm:mb-2.5 [text-shadow:0_2px_18px_rgba(4,28,20,0.5)]">
+                    {siteContent.brideName}{' '}
+                    <span className="font-script text-[#E8CA6B] font-normal text-[42px] min-[375px]:text-[48px] sm:text-[54px] md:text-[60px] lg:text-[58px] xl:text-[70px]">
+                      &amp;
+                    </span>{' '}
+                    {siteContent.groomName}
+                  </h1>
+
+                  <p className="font-serif italic text-[15px] sm:text-base md:text-lg text-[#FAF7F0]/92 max-w-xl mx-auto lg:mx-0 break-words leading-snug [text-shadow:0_1px_12px_rgba(4,28,20,0.45)]">
+                    {siteContent.mainVenue}
+                  </p>
+                </div>
+
+                {/* Ceremony Countdown & Action Controls */}
+                <div className="w-full max-w-md mx-auto lg:mx-0 lg:w-auto lg:max-w-none flex flex-col items-center lg:items-end gap-3.5 sm:gap-4 shrink-0">
+                  {/* Hero Ceremony Countdown (Strictly Targets 12 Dec 2026 10:00 AM Africa/Lagos) */}
+                  {countdown.isReached ? (
+                    <div className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-[#073B2B]/75 backdrop-blur-md border border-[#C5A04A]/45 text-[#F3E5AB] font-serif italic text-base sm:text-lg">
+                      <Sparkles className="w-4 h-4 text-[#C5A04A] shrink-0" />
+                      <span>{DEFAULT_WEDDING_DAY_CELEBRATING_LINE}</span>
+                    </div>
+                  ) : (
+                    <div
+                      aria-label="Countdown to the wedding ceremony in West Africa Time"
+                      className="grid grid-cols-4 gap-1.5 sm:gap-5 px-3 sm:px-6 py-3 rounded-xl bg-[#073B2B]/72 backdrop-blur-md border border-[#C5A04A]/38 w-full lg:w-auto lg:min-w-[336px]"
+                    >
+                      {[
+                        { label: 'Days', value: countdown.days },
+                        { label: 'Hours', value: countdown.hours },
+                        { label: 'Minutes', value: countdown.minutes },
+                        { label: 'Seconds', value: countdown.seconds }
+                      ].map((unit) => (
+                        <div key={unit.label} className="text-center min-w-0">
+                          <div className="font-serif text-xl sm:text-2xl font-semibold text-[#F3E5AB] tabular-nums leading-none">
+                            {String(unit.value).padStart(2, '0')}
+                          </div>
+                          <div className="mt-1 text-[10px] sm:text-[11px] uppercase tracking-[0.06em] sm:tracking-[0.14em] text-[#FAF7F0]/85 truncate">
+                            {unit.label}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Hero Action Controls */}
+                  {(sections.rsvp || experience.challenge || experience.digitalInvitation || isEarlyCelebration) && (
+                    <div className="w-full lg:w-auto flex flex-col sm:flex-row items-stretch sm:items-center justify-center lg:justify-end gap-2.5 sm:gap-2.5 xl:gap-3">
+                      {isEarlyCelebration && sections.gallery && interactions.guestUploads ? (
+                        <button
+                          type="button"
+                          onClick={() => scrollToSection('gallery-upload')}
+                          className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 xl:px-6 py-2.5 min-h-[44px] rounded-xl bg-[#C5A04A] hover:bg-[#D4B05B] text-[#073B2B] text-xs sm:text-[13px] font-bold uppercase tracking-[0.14em] transition-colors shadow-md cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          <Upload className="w-3.5 h-3.5 shrink-0" />
+                          <span>Share Your Moments</span>
+                        </button>
+                      ) : sections.rsvp ? (
+                        <button
+                          type="button"
+                          onClick={() => scrollToSection('rsvp')}
+                          className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-5 xl:px-6 py-2.5 min-h-[44px] rounded-xl bg-[#C5A04A] hover:bg-[#D4B05B] text-[#073B2B] text-xs sm:text-[13px] font-bold uppercase tracking-[0.15em] transition-colors shadow-md cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          <span>RSVP Now</span>
+                        </button>
+                      ) : null}
+
+                      {(experience.challenge || experience.digitalInvitation) && (
+                        <div className="flex flex-wrap sm:flex-nowrap items-center justify-center gap-2 sm:gap-2.5 xl:gap-3 min-w-0">
+                          {experience.challenge && (
+                            <button
+                              type="button"
+                              onClick={onGoChallenge}
+                              className="flex-1 sm:flex-initial min-w-0 max-w-full sm:max-w-[235px] inline-flex items-center justify-center gap-1.5 px-4 xl:px-5 py-2.5 min-h-[44px] rounded-xl bg-[#07543E]/85 hover:bg-[#07543E] text-white border border-[#C5A04A]/50 text-xs sm:text-[13px] font-semibold uppercase tracking-[0.11em] backdrop-blur-xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                            >
+                              <Sparkles className="w-3.5 h-3.5 text-[#F3E5AB] shrink-0" />
+                              <span className="truncate">
+                                {isChallengePassed
+                                  ? `View Pass (${guestName.trim() || 'Cleared'})`
+                                  : `${siteContent.hashtag} Challenge`}
+                              </span>
+                            </button>
+                          )}
+
+                          {experience.digitalInvitation && (
+                            <button
+                              type="button"
+                              onClick={onGoInvitation}
+                              className="inline-flex items-center justify-center gap-1.5 px-3 py-2.5 min-h-[44px] text-xs sm:text-[13px] font-medium tracking-[0.1em] uppercase text-[#F3E5AB] hover:text-white underline underline-offset-8 transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                            >
+                              <MailOpen className="w-3.5 h-3.5 shrink-0" />
+                              <span>Digital Invite</span>
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
           </div>
-        </div>
-      </section>
+        </section>
 
-      {/* ====================================================================
-          2. WELCOME SECTION (Ivory #FAF7F0 — Single Column Luxury Letter)
-      ==================================================================== */}
-      <section
-        id="welcome"
-        {...welcomeTypoProps}
-        className="scroll-mt-20 py-16 sm:py-24 px-4 sm:px-6 border-b border-[#07543E]/10 bg-[#FAF7F0]"
-      >
-        <div className="max-w-2xl mx-auto text-center">
-          <div className="flex justify-center mb-5">
-            <Crest size="md" />
+        {/* MODE 2: EARLY CELEBRATION ANNOUNCEMENT BANNER (Fri 11 Dec, 12:00 PM WAT+) */}
+        {isEarlyCelebration && (
+          <section
+            aria-label="Early wedding celebration announcement"
+            className="bg-gradient-to-r from-[#073B2B] via-[#07543E] to-[#073B2B] text-[#FAF7F0] border-y border-[#C5A04A]/45 px-4 sm:px-6 py-8 sm:py-10"
+          >
+            <div className="max-w-4xl mx-auto flex flex-col md:flex-row md:items-center justify-between gap-6 text-center md:text-left">
+              <div className="space-y-2 max-w-2xl">
+                <p className="text-xs uppercase tracking-[0.22em] text-[#F3E5AB] font-semibold inline-flex items-center justify-center md:justify-start gap-2">
+                  <Sparkles className="w-3.5 h-3.5 text-[#C5A04A]" />
+                  <span>Early Celebration · Guest Gallery Now Unlocked</span>
+                </p>
+                <h2 className="font-serif text-2xl sm:text-3xl md:text-4xl font-semibold text-white leading-tight">
+                  {DEFAULT_EARLY_CELEBRATION_HEADING}
+                </h2>
+                <p className="text-sm sm:text-base text-[#FAF7F0]/88 leading-relaxed">
+                  {DEFAULT_EARLY_CELEBRATION_MESSAGE}
+                </p>
+              </div>
+
+              {sections.gallery && (
+                <div className="flex flex-col sm:flex-row md:flex-col items-stretch sm:items-center justify-center gap-2.5 shrink-0">
+                  {interactions.guestUploads && (
+                    <button
+                      type="button"
+                      onClick={() => scrollToSection('gallery-upload')}
+                      className="inline-flex items-center justify-center gap-2 px-6 py-3 min-h-[48px] rounded-xl bg-[#C5A04A] hover:bg-[#D4B05B] text-[#073B2B] text-xs sm:text-sm font-bold uppercase tracking-[0.14em] transition-colors shadow-md cursor-pointer whitespace-nowrap"
+                    >
+                      <Upload className="w-4 h-4 shrink-0" />
+                      <span>Share Your Moments</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => scrollToSection('gallery')}
+                    className="inline-flex items-center justify-center gap-2 px-5 py-2.5 min-h-[42px] rounded-xl border border-[#F3E5AB]/45 hover:bg-white/10 text-[#F3E5AB] text-xs font-semibold uppercase tracking-[0.14em] transition-colors cursor-pointer whitespace-nowrap"
+                  >
+                    <Camera className="w-3.5 h-3.5 shrink-0" />
+                    <span>Explore Gallery</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          </section>
+        )}
+
+        {/* ====================================================================
+            2. WELCOME SECTION (Ivory #FAF7F0 — Single Column Luxury Letter)
+        ==================================================================== */}
+        <section
+          id="welcome"
+          {...welcomeTypoProps}
+          className="scroll-mt-20 py-16 sm:py-24 px-4 sm:px-6 border-b border-[#07543E]/10 bg-[#FAF7F0]"
+        >
+          <div className="max-w-2xl mx-auto text-center">
+            <div className="flex justify-center mb-5">
+              <Crest size="md" />
+            </div>
+
+            <p
+              data-typo="label"
+              className="text-xs sm:text-sm uppercase tracking-[0.24em] text-[#737746] font-semibold mb-3"
+            >
+              Welcome · {siteContent.hashtag}
+            </p>
+
+            <h2
+              data-typo="heading"
+              className="font-serif text-[34px] sm:text-5xl lg:text-[52px] font-semibold text-[#07543E] text-balance leading-tight mb-8"
+            >
+              {siteContent.welcomeHeading}
+            </h2>
+
+            <div className="h-[1px] w-24 mx-auto bg-gradient-to-r from-transparent via-[#C5A04A] to-transparent mb-8" />
+
+            <div className="space-y-6 text-left sm:text-center text-base sm:text-lg text-[#262820]/85 leading-[1.75] sm:leading-loose font-serif">
+              {siteContent.welcomeParagraphs.map((para, idx) => (
+                <p
+                  key={idx}
+                  data-typo="body"
+                  className={
+                    idx === 0
+                      ? 'first-letter:text-5xl first-letter:font-serif first-letter:font-semibold first-letter:text-[#07543E] first-letter:float-left first-letter:mr-3 first-letter:mt-1 first-letter:leading-none sm:first-letter:float-none sm:first-letter:text-lg sm:first-letter:font-normal sm:first-letter:mr-0 sm:first-letter:mt-0'
+                      : ''
+                  }
+                >
+                  {para}
+                </p>
+              ))}
+            </div>
+
+            <p
+              data-typo="caption"
+              className="mt-9 font-serif italic text-xl sm:text-2xl text-[#07543E] whitespace-pre-line"
+            >
+              {siteContent.welcomeSignOff}
+            </p>
+
+            <div className="mt-10 h-[1px] w-24 mx-auto bg-gradient-to-r from-transparent via-[#C5A04A] to-transparent" />
           </div>
-
-          <p
-            data-typo="label"
-            className="text-xs sm:text-sm uppercase tracking-[0.24em] text-[#737746] font-semibold mb-3"
-          >
-            Welcome · {siteContent.hashtag}
-          </p>
-
-          <h2
-            data-typo="heading"
-            className="font-serif text-[34px] sm:text-5xl lg:text-[52px] font-semibold text-[#07543E] text-balance leading-tight mb-8"
-          >
-            {siteContent.welcomeHeading}
-          </h2>
-
-          <div className="h-[1px] w-24 mx-auto bg-gradient-to-r from-transparent via-[#C5A04A] to-transparent mb-8" />
-
-          <div className="space-y-6 text-left sm:text-center text-base sm:text-lg text-[#262820]/85 leading-[1.75] sm:leading-loose font-serif">
-            {siteContent.welcomeParagraphs.map((para, idx) => (
-              <p
-                key={idx}
-                data-typo="body"
-                className={
-                  idx === 0
-                    ? 'first-letter:text-5xl first-letter:font-serif first-letter:font-semibold first-letter:text-[#07543E] first-letter:float-left first-letter:mr-3 first-letter:mt-1 first-letter:leading-none sm:first-letter:float-none sm:first-letter:text-lg sm:first-letter:font-normal sm:first-letter:mr-0 sm:first-letter:mt-0'
-                    : ''
-                }
-              >
-                {para}
-              </p>
-            ))}
-          </div>
-
-          <p
-            data-typo="caption"
-            className="mt-9 font-serif italic text-xl sm:text-2xl text-[#07543E] whitespace-pre-line"
-          >
-            {siteContent.welcomeSignOff}
-          </p>
-
-          <div className="mt-10 h-[1px] w-24 mx-auto bg-gradient-to-r from-transparent via-[#C5A04A] to-transparent" />
-        </div>
-      </section>
-      </>
+        </section>
+        </>
+        )
       )}
 
       {/* ====================================================================
@@ -1060,19 +1474,10 @@ export const WeddingWebsite: React.FC<WeddingWebsiteProps> = ({
 
       {/* ====================================================================
           7. WEDDING HIGHLIGHTS SLIDESHOW + SERVER-LOCKED GUEST GALLERY
+          (Rendered here in Countdown & Early Celebration modes; elevated to
+           immediately follow the hero in Wedding Day & Thank-You modes.)
       ==================================================================== */}
-      {sections.gallery && (
-        <GallerySection
-          galleryPublicEnabled={siteContent.galleryPublicEnabled}
-          galleryUnlockISO={siteContent.galleryUnlockISO}
-          guestUploadsEnabled={interactions.guestUploads}
-          coupleNames={siteContent.coupleNames}
-          slideshowItems={siteContent.slideshowItems}
-          slideshowAutoplay={siteContent.slideshowAutoplay}
-          slideshowIntervalMs={siteContent.slideshowIntervalMs}
-          typography={siteContent.sectionTypography?.gallery}
-        />
-      )}
+      {!galleryElevatedToTop && renderGallerySection()}
 
       {/* ====================================================================
           8. INTERACTIVE INVITATION & WEDDING CHALLENGE EXPERIENCE

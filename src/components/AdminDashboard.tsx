@@ -35,7 +35,8 @@ import {
   Type,
   Copy,
   SlidersHorizontal,
-  BarChart3
+  BarChart3,
+  Sparkles
 } from 'lucide-react';
 import { WeddingPuzzleBoard } from './WeddingPhotoPuzzleSection';
 import { AdminMusicLibraryPanel } from './admin/AdminMusicLibraryPanel';
@@ -45,6 +46,7 @@ import { AdminSlideshowPanel } from './admin/AdminSlideshowPanel';
 import { AdminWebsiteImagesPanel } from './admin/AdminWebsiteImagesPanel';
 import { AdminVisibilityControlsPanel } from './admin/AdminVisibilityControlsPanel';
 import { AdminAnalyticsPanel } from './admin/AdminAnalyticsPanel';
+import { AdminCelebrationModesPanel } from './admin/AdminCelebrationModesPanel';
 import { User } from 'firebase/auth';
 import {
   signInAdminWithGoogle,
@@ -101,9 +103,15 @@ import {
   SongSuggestion,
   SlideshowSlideItem,
   SectionImagesMap,
-  VisibilitySettingsData
+  VisibilitySettingsData,
+  CelebrationModeSettings,
+  CelebrationPreviewMode
 } from '../types';
 import { countEnabledVisibilityControls } from '../utils/visibilitySettings';
+import {
+  ResolvedCelebrationState,
+  resolveCelebrationState
+} from '../utils/celebrationModes';
 import {
   FILE_INPUT_ACCEPT,
   MAX_AUDIO_BYTES,
@@ -119,6 +127,12 @@ import {
 interface AdminDashboardProps {
   siteContent: SiteContentData;
   visibilitySettings: VisibilitySettingsData;
+  celebrationState?: ResolvedCelebrationState;
+  adminPreviewMode?: CelebrationPreviewMode;
+  onPreviewCelebrationMode?: (
+    mode: CelebrationPreviewMode,
+    options?: { navigateToWebsite?: boolean }
+  ) => void;
   currentUser: User | null;
   isAuthorizedAdmin: boolean;
   authLoading: boolean;
@@ -128,6 +142,7 @@ interface AdminDashboardProps {
 type AdminTab =
   | 'overview'
   | 'analytics'
+  | 'celebration'
   | 'visibility'
   | 'content'
   | 'images'
@@ -296,11 +311,26 @@ function resolveDisplayedDriveAuth(
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   siteContent,
   visibilitySettings,
+  celebrationState,
+  adminPreviewMode = 'live',
+  onPreviewCelebrationMode,
   currentUser,
   isAuthorizedAdmin,
   authLoading,
   onReturnToWebsite
 }) => {
+  const effectiveCelebrationState = useMemo(
+    () =>
+      celebrationState ??
+      resolveCelebrationState({
+        nowMs: Date.now(),
+        siteContent,
+        isAuthorizedAdmin,
+        adminPreviewMode
+      }),
+    [celebrationState, siteContent, isAuthorizedAdmin, adminPreviewMode]
+  );
+
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
   const [signInError, setSignInError] = useState<string | null>(null);
   const [signingIn, setSigningIn] = useState(false);
@@ -690,6 +720,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
     } finally {
       setSavingContent(false);
+    }
+  };
+
+  const handleSaveCelebrationSettings = async (
+    nextSettings: CelebrationModeSettings
+  ) => {
+    const nextSiteContent: SiteContentData = {
+      ...siteContent,
+      celebrationModes: nextSettings,
+      galleryUnlockISO: nextSettings.earlyCelebrationUnlockISO
+    };
+    setDraftContent(nextSiteContent);
+    await handleSaveSiteContent(nextSiteContent);
+    try {
+      const refreshed = await fetchGalleryServerStatus();
+      setServerStatus(refreshed);
+    } catch {
+      // Non-fatal; status will sync on next poll
     }
   };
 
@@ -1217,6 +1265,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         {[
           { id: 'overview', label: 'Overview', icon: LayoutDashboard },
           { id: 'analytics', label: 'Analytics', icon: BarChart3 },
+          { id: 'celebration', label: 'Celebration Modes', icon: Sparkles },
           { id: 'visibility', label: 'Visibility Controls', icon: SlidersHorizontal },
           { id: 'content', label: 'Website Content', icon: FileEdit },
           { id: 'images', label: 'Website Images', icon: ImageIcon },
@@ -1382,6 +1431,43 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             );
           })()}
+
+          {/* Celebration Modes Quick Status Strip */}
+          <div className="p-4 sm:p-5 rounded-xl bg-[#FFFDF8] border border-[#C5A04A]/35 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <Sparkles className="w-5 h-5 text-[#C5A04A] mt-0.5 shrink-0" />
+              <div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <h2 className="font-serif text-lg sm:text-xl font-semibold text-[#07543E]">
+                    Date-Driven Celebration Modes
+                  </h2>
+                  <span className="px-2.5 py-0.5 rounded-md text-[11px] font-semibold uppercase tracking-wider bg-[#07543E]/10 text-[#07543E]">
+                    Live: {effectiveCelebrationState.liveMeta.shortLabel}
+                  </span>
+                  {effectiveCelebrationState.isPreview && (
+                    <span className="px-2.5 py-0.5 rounded-md text-[11px] font-semibold uppercase tracking-wider bg-[#C5A04A]/25 text-[#073B2B]">
+                      Admin Preview: {effectiveCelebrationState.meta.shortLabel}
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs sm:text-sm text-[#262820]/70 mt-0.5">
+                  Automatic WAT transitions are{' '}
+                  <strong>
+                    {effectiveCelebrationState.autoTransitionsEnabled ? 'enabled' : 'disabled'}
+                  </strong>
+                  . Preview every phase safely or customize Friday unlock, Saturday evening transition, and Thank-You content.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveTab('celebration')}
+              className="inline-flex items-center justify-center gap-1.5 px-4 min-h-[42px] rounded-lg border border-[#C5A04A]/50 bg-white hover:bg-[#FAF7F0] text-xs font-semibold uppercase tracking-wider text-[#07543E] cursor-pointer shrink-0"
+            >
+              <Sparkles className="w-3.5 h-3.5 text-[#C5A04A]" />
+              <span>Manage &amp; Preview Modes</span>
+            </button>
+          </div>
 
           {/* Google Drive OAuth 2.0 Connection Panel */}
           <div className="p-5 sm:p-6 rounded-xl bg-[#FFFDF8] border border-[#07543E]/15 space-y-5">
@@ -1754,6 +1840,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {/* ====================================================================
+          TAB: CELEBRATION MODES & SAFE PREVIEW
+      ==================================================================== */}
+      {activeTab === 'celebration' && (
+        <AdminCelebrationModesPanel
+          siteContent={siteContent}
+          celebrationState={effectiveCelebrationState}
+          adminPreviewMode={adminPreviewMode}
+          savingContent={savingContent}
+          onPreviewMode={(mode, options) => {
+            onPreviewCelebrationMode?.(mode, options);
+          }}
+          onSaveSettings={handleSaveCelebrationSettings}
+          onOpenWebsiteImages={() => setActiveTab('images')}
+        />
       )}
 
       {/* ====================================================================

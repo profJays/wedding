@@ -19,11 +19,13 @@ import { isPlayableMusicUrl } from './services/musicPlayback';
 import { WEDDING_QUESTIONS } from './data/questions';
 import { DEFAULT_SITE_CONTENT } from './data/weddingSite';
 import { subscribeToAuth } from './services/firebase';
+import { Eye, X, Settings } from 'lucide-react';
 import {
   subscribeSiteContent,
   subscribeVisibilitySettings,
   subscribeEnabledMusicTracks,
-  checkCurrentUserIsAdmin
+  checkCurrentUserIsAdmin,
+  fetchGalleryServerStatus
 } from './services/weddingRepository';
 import {
   DEFAULT_VISIBILITY_SETTINGS,
@@ -32,8 +34,13 @@ import {
   resolveSafeViewForSettings
 } from './utils/visibilitySettings';
 import {
+  CELEBRATION_MODE_CATALOG,
+  resolveCelebrationState
+} from './utils/celebrationModes';
+import {
   AppView,
   AnswerOption,
+  CelebrationPreviewMode,
   MusicTrack,
   SiteContentData,
   VisibilitySettingsData
@@ -80,6 +87,95 @@ export default function App() {
   const [authLoading, setAuthLoading] = useState<boolean>(true);
   const [analyticsReady, setAnalyticsReady] = useState<boolean>(false);
   const [authReadyForAnalytics, setAuthReadyForAnalytics] = useState<boolean>(false);
+
+  // Authoritative WAT celebration clock + safe admin-only preview mode
+  const serverClockOffsetRef = useRef<number>(0);
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
+  const [adminPreviewMode, setAdminPreviewMode] = useState<CelebrationPreviewMode>('live');
+
+  useEffect(() => {
+    let active = true;
+    const syncServerClock = async () => {
+      try {
+        const status = await fetchGalleryServerStatus();
+        if (!active) return;
+        if (typeof status.serverTimeMs === 'number' && Number.isFinite(status.serverTimeMs)) {
+          serverClockOffsetRef.current = status.serverTimeMs - Date.now();
+          setNowMs(Date.now() + serverClockOffsetRef.current);
+        }
+      } catch {
+        // Keep local UTC epoch clock if status endpoint is temporarily unreachable
+      }
+    };
+
+    const refreshClockNow = () => {
+      setNowMs(Date.now() + serverClockOffsetRef.current);
+    };
+
+    void syncServerClock();
+    const secondTick = window.setInterval(refreshClockNow, 1000);
+    const serverSyncInterval = window.setInterval(() => {
+      void syncServerClock();
+    }, 5 * 60 * 1000);
+
+    const handleVisibilityOrFocus = () => {
+      if (document.visibilityState === 'hidden') return;
+      refreshClockNow();
+      void syncServerClock();
+    };
+
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    window.addEventListener('pageshow', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
+    return () => {
+      active = false;
+      window.clearInterval(secondTick);
+      window.clearInterval(serverSyncInterval);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      window.removeEventListener('pageshow', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+    };
+  }, []);
+
+  // Re-evaluate celebration time immediately on every view/route change
+  useEffect(() => {
+    setNowMs(Date.now() + serverClockOffsetRef.current);
+  }, [view]);
+
+  // Security guard: immediately clear any admin preview state if not an authorized admin
+  useEffect(() => {
+    if (!isAuthorizedAdmin && adminPreviewMode !== 'live') {
+      setAdminPreviewMode('live');
+    }
+  }, [isAuthorizedAdmin, adminPreviewMode]);
+
+  const celebrationState = useMemo(
+    () =>
+      resolveCelebrationState({
+        nowMs,
+        siteContent,
+        isAuthorizedAdmin,
+        adminPreviewMode: isAuthorizedAdmin ? adminPreviewMode : 'live'
+      }),
+    [nowMs, siteContent, isAuthorizedAdmin, adminPreviewMode]
+  );
+
+  const handlePreviewCelebrationMode = (
+    nextMode: CelebrationPreviewMode,
+    options?: { navigateToWebsite?: boolean }
+  ) => {
+    if (!isAuthorizedAdmin) return;
+    setAdminPreviewMode(nextMode);
+    if (options?.navigateToWebsite) {
+      if (typeof window !== 'undefined' && window.location.hash === '#admin') {
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+      }
+      setHasEnteredWebsite(true);
+      setView('website');
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
 
   useEffect(() => {
     const unsubSite = subscribeSiteContent((data) => {
@@ -531,11 +627,75 @@ export default function App() {
             onGoChallenge={handleGoChallenge}
           />
 
+          {/* Safe Admin-Only Celebration Mode Preview Bar (NEVER rendered for public guests) */}
+          {isAuthorizedAdmin && celebrationState.isPreview && view !== 'admin' && (
+            <div
+              role="region"
+              aria-label="Admin celebration mode preview controls"
+              className="w-full bg-[#073B2B] text-[#FAF7F0] border-b border-[#C5A04A]/55 px-3 sm:px-6 py-2.5"
+            >
+              <div className="max-w-6xl mx-auto flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-[#C5A04A] text-[#073B2B] font-bold uppercase tracking-wider">
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>Admin Preview</span>
+                  </span>
+                  <span className="font-semibold text-[#F3E5AB]">
+                    {celebrationState.meta.label}
+                  </span>
+                  <span className="text-[#FAF7F0]/75">
+                    (Public visitors see live: {celebrationState.liveMeta.shortLabel})
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {CELEBRATION_MODE_CATALOG.map((item) => {
+                    const active = celebrationState.mode === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => handlePreviewCelebrationMode(item.id)}
+                        className={`px-2.5 py-1.5 rounded-md text-[11px] font-semibold transition-colors cursor-pointer ${
+                          active
+                            ? 'bg-[#F3E5AB] text-[#073B2B]'
+                            : 'bg-white/10 hover:bg-white/20 text-[#FAF7F0]'
+                        }`}
+                      >
+                        {item.shortLabel}
+                      </button>
+                    );
+                  })}
+
+                  <button
+                    type="button"
+                    onClick={() => handlePreviewCelebrationMode('live')}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-[#F3E5AB]/50 hover:bg-white/10 text-[#F3E5AB] text-[11px] font-semibold cursor-pointer"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                    <span>Exit Preview</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleGoAdmin}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-[#07543E] hover:bg-[#09694E] border border-[#C5A04A]/40 text-white text-[11px] font-semibold cursor-pointer"
+                  >
+                    <Settings className="w-3.5 h-3.5 text-[#F3E5AB]" />
+                    <span>Admin</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           {view === 'website' ? (
             <main className="flex-1 w-full">
               <WeddingWebsite
                 siteContent={siteContent}
                 visibilitySettings={visibilitySettings}
+                celebrationState={celebrationState}
+                isAuthorizedAdmin={isAuthorizedAdmin}
                 guestName={guestName}
                 isChallengePassed={isChallengePassed}
                 availableSongs={effectiveSongs}
@@ -551,6 +711,9 @@ export default function App() {
               <AdminDashboard
                 siteContent={siteContent}
                 visibilitySettings={visibilitySettings}
+                celebrationState={celebrationState}
+                adminPreviewMode={isAuthorizedAdmin ? adminPreviewMode : 'live'}
+                onPreviewCelebrationMode={handlePreviewCelebrationMode}
                 currentUser={currentUser}
                 isAuthorizedAdmin={isAuthorizedAdmin}
                 authLoading={authLoading}

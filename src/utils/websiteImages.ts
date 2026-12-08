@@ -48,6 +48,24 @@ export const WEBSITE_IMAGE_SLOTS: WebsiteImageSlotDefinition[] = [
     driveCategory: 'website_homepage'
   },
   {
+    id: 'thankyou',
+    sectionLabel: 'Thank-You Mode',
+    title: 'Thank-You Mode — Post-Event Hero Photograph',
+    description:
+      'Hero photograph displayed in Thank-You & Wedding Memories Mode starting Saturday evening (6:00 PM WAT). Defaults to your main welcome hero photograph if not set separately.',
+    locationHint: 'Thank-You Mode hero banner (Sat 12 Dec, 6:00 PM WAT onward)',
+    defaultUrl: WEDDING_PHOTOS.hero.src,
+    defaultAlt: 'Mary and Joseph celebrating their wedding day',
+    defaultFitMode: 'cover',
+    defaultFocalPosition: 'top',
+    defaultOverlayIntensity: 'medium',
+    supportsOverlay: true,
+    supportsFitMode: true,
+    supportsFocalPosition: true,
+    canRemove: false,
+    driveCategory: 'website_homepage'
+  },
+  {
     id: 'story',
     sectionLabel: 'Our Story',
     title: 'Our Story — Couple Portrait',
@@ -281,6 +299,20 @@ export function resolveWebsiteImageSlot(
       storageProvider: heroUrl.includes('/api/gallery/drive/')
         ? 'google_drive'
         : 'site_asset'
+    };
+  }
+
+  if (slotId === 'thankyou') {
+    const heroResolved = resolveWebsiteImageSlot(siteContent, 'hero');
+    return {
+      ...buildDefaultSlotConfig('thankyou'),
+      fileUrl: heroResolved.fileUrl,
+      driveFileId: heroResolved.driveFileId,
+      storageProvider: heroResolved.storageProvider,
+      fitMode: heroResolved.fitMode,
+      focalPosition: heroResolved.focalPosition,
+      overlayIntensity: heroResolved.overlayIntensity || 'medium',
+      altText: heroResolved.altText || def.defaultAlt
     };
   }
 

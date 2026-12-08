@@ -501,7 +501,7 @@ export const AdminWebsiteImagesPanel: React.FC<AdminWebsiteImagesPanelProps> = (
           const isDirty = dirtySlots.has(slot.id);
           const isOriginal = isSlotAtOriginalDefault(slot.id, config);
           const optionsOpen = Boolean(expandedOptions[slot.id]);
-          const isHero = slot.id === 'hero';
+          const isHero = slot.id === 'hero' || slot.id === 'thankyou';
           const isSchedule = slot.id === 'schedule';
 
           return (
@@ -559,10 +559,10 @@ export const AdminWebsiteImagesPanel: React.FC<AdminWebsiteImagesPanelProps> = (
                     {isHero && (
                       <div className="absolute inset-x-0 bottom-3 px-4 text-center pointer-events-none">
                         <p className="font-serif text-lg sm:text-xl font-semibold text-white drop-shadow-xs">
-                          {coupleNames}
+                          {slot.id === 'thankyou' ? 'Thank You for Celebrating With Us!' : coupleNames}
                         </p>
                         <p className="text-[10px] uppercase tracking-[0.2em] text-[#F3E5AB]">
-                          Hero readability preview
+                          {slot.id === 'thankyou' ? 'Thank-You hero readability preview' : 'Hero readability preview'}
                         </p>
                       </div>
                     )}
